@@ -2,9 +2,10 @@
 """
 archivio.py - Gestore Archiviazione Gerarchica per Cliente / Anno / Mese (01 - Gennaio .. 12 - Dicembre)
 Supporta:
-1) Salvataggio in qualsiasi cartella locale o Google Drive Desktop (percorso modificabile).
-2) Salvataggio diretto su Google Drive Cloud API (ID, Link o Nome cartella modificabile).
-Riconosce automaticamente clienti già esistenti tramite P.IVA / CF e nome normalizzato (evita duplicati).
+1) Service Account GCP (GCP_SERVICE_ACCOUNT nei Secrets) su cartella Google Drive condivisa.
+2) OAuth utente (GOOGLE_OAUTH).
+3) Cartella locale / Google Drive Desktop.
+Riconosce automaticamente clienti già esistenti tramite P.IVA / CF e nome (evita duplicati).
 """
 
 from datetime import datetime
@@ -41,7 +42,6 @@ LEGAL_STOPWORDS = {
 def _pulisci_nome_cartella(nome: str, fallback: str = "CLIENTE_GENERICO") -> str:
     s = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", str(nome or "")).strip()
     s = re.sub(r"\s+", " ", s)
-    # Rimuove eventuali prefissi duplicati tipo "SRL SRL 4SALE" -> "SRL 4SALE"
     parole = s.split(" ")
     pulite = []
     for w in parole:
@@ -57,7 +57,6 @@ def _normalizza_chiave_cliente(nome: str) -> str:
     txt = unicodedata.normalize("NFKD", txt).encode("ascii", "ignore").decode("ascii")
     txt = re.sub(r"[^A-Z0-9\s]", " ", txt)
     tokens = [t for t in txt.split() if t and t not in LEGAL_STOPWORDS]
-    # Rimuove eventuali token duplicati preservando l'ordine
     unici = []
     for t in tokens:
         if t not in unici:
@@ -87,7 +86,6 @@ def _estrai_anno_mese(data_doc: str):
 
 
 def _estrai_drive_folder_id(val: str) -> str:
-    """Estrae l'ID cartella se l'utente ha incollato un link di Google Drive o un ID diretto."""
     v = str(val or "").strip()
     if not v:
         return ""
@@ -110,7 +108,7 @@ def _nome_file_univoco_locale(cartella: str, nome_file: str, contenuto_bytes: by
         try:
             with open(os.path.join(cartella, cand), "rb") as f:
                 if f.read() == contenuto_bytes:
-                    return cand  # Stesso identico file: aggiorna senza duplicare
+                    return cand
         except Exception:
             pass
         cand = f"{base}_{idx}{ext}"
@@ -119,7 +117,7 @@ def _nome_file_univoco_locale(cartella: str, nome_file: str, contenuto_bytes: by
 
 
 # ==============================================================================
-# MODALITA' 1: ARCHIVIO LOCALE / GOOGLE DRIVE DESKTOP (PERCORSO MODIFICABILE)
+# MODALITA' 1: ARCHIVIO LOCALE / GOOGLE DRIVE DESKTOP
 # ==============================================================================
 def salva_in_cartella_locale(
     root_path: str,
@@ -155,13 +153,11 @@ def salva_in_cartella_locale(
 
     cartella_cliente = None
 
-    # 1. Cerca prima per P.IVA esatta nell'indice
     if piva_clean and piva_clean in indice:
         cand = indice[piva_clean]
         if cand in cartelle_esistenti:
             cartella_cliente = cand
 
-    # 2. Cerca per P.IVA nel nome cartella o per somiglianza nome tra tutte le cartelle esistenti
     if not cartella_cliente:
         for d in cartelle_esistenti:
             if piva_clean and piva_clean in d:
@@ -171,7 +167,6 @@ def salva_in_cartella_locale(
                 cartella_cliente = d
                 break
 
-    # 3. Se non esiste ancora, crea nuova cartella cliente
     creato_nuovo_cliente = False
     if not cartella_cliente:
         cartella_cliente = _pulisci_nome_cartella(cliente_nome)
@@ -212,7 +207,7 @@ def salva_in_cartella_locale(
 
 
 # ==============================================================================
-# MODALITA' 2: GOOGLE DRIVE CLOUD API (martina.studio.evangelista@gmail.com)
+# MODALITA' 2: GOOGLE DRIVE CLOUD (SERVICE ACCOUNT O OAUTH)
 # ==============================================================================
 def _ottieni_servizio_drive(secrets_dict=None):
     try:
@@ -222,52 +217,53 @@ def _ottieni_servizio_drive(secrets_dict=None):
         from google.auth.transport.requests import Request
     except ImportError:
         return None, (
-            "Librerie Google Drive mancanti. Installa: "
-            "google-api-python-client google-auth google-auth-oauthlib"
+            "Librerie Google Drive mancanti. Installa in requirements.txt: "
+            "google-api-python-client google-auth google-auth-oauthlib google-auth-httplib2"
         )
 
     scopes = ["https://www.googleapis.com/auth/drive"]
     creds = None
+    sec = secrets_dict or {}
 
-    # 1. OAuth utente da st.secrets["GOOGLE_OAUTH"] o token.json (ideale per account @gmail.com)
-    if secrets_dict and "GOOGLE_OAUTH" in secrets_dict:
+    # 1. Prova prima con Service Account (GCP_SERVICE_ACCOUNT in stringa JSON o dict)
+    raw_sa = sec.get("GCP_SERVICE_ACCOUNT") or sec.get("gcp_service_account")
+    if raw_sa:
         try:
-            info = dict(secrets_dict["GOOGLE_OAUTH"])
-            creds = Credentials.from_authorized_user_info(info, scopes)
+            if isinstance(raw_sa, str):
+                info_sa = json.loads(raw_sa.strip())
+            else:
+                info_sa = dict(raw_sa)
+            creds = service_account.Credentials.from_service_account_info(info_sa, scopes=scopes)
+        except Exception as e:
+            return None, f"Errore lettura GCP_SERVICE_ACCOUNT nei Secrets: {e}"
+    elif os.path.exists("service_account.json"):
+        try:
+            creds = service_account.Credentials.from_service_account_file("service_account.json", scopes=scopes)
+        except Exception as e:
+            return None, f"Errore file service_account.json: {e}"
+
+    # 2. In alternativa prova GOOGLE_OAUTH
+    if not creds and ("GOOGLE_OAUTH" in sec or "google_oauth" in sec):
+        try:
+            raw_oa = sec.get("GOOGLE_OAUTH") or sec.get("google_oauth")
+            info_oa = json.loads(raw_oa.strip()) if isinstance(raw_oa, str) else dict(raw_oa)
+            creds = Credentials.from_authorized_user_info(info_oa, scopes)
             if creds and creds.expired and creds.refresh_token:
                 creds.refresh(Request())
         except Exception as e:
-            return None, f"Errore credenziali GOOGLE_OAUTH: {e}"
-    elif os.path.exists("token.json"):
+            return None, f"Errore GOOGLE_OAUTH nei Secrets: {e}"
+    elif not creds and os.path.exists("token.json"):
         try:
             creds = Credentials.from_authorized_user_file("token.json", scopes)
             if creds and creds.expired and creds.refresh_token:
                 creds.refresh(Request())
-                with open("token.json", "w", encoding="utf-8") as tf:
-                    tf.write(creds.to_json())
         except Exception as e:
             return None, f"Errore token.json: {e}"
 
-    # 2. Service Account da st.secrets["gcp_service_account"] o service_account.json
-    if not creds and secrets_dict and "gcp_service_account" in secrets_dict:
-        try:
-            creds = service_account.Credentials.from_service_account_info(
-                dict(secrets_dict["gcp_service_account"]), scopes=scopes
-            )
-        except Exception as e:
-            return None, f"Errore gcp_service_account: {e}"
-    elif not creds and os.path.exists("service_account.json"):
-        try:
-            creds = service_account.Credentials.from_service_account_file(
-                "service_account.json", scopes=scopes
-            )
-        except Exception as e:
-            return None, f"Errore service_account.json: {e}"
-
     if not creds:
         return None, (
-            "Nessuna credenziale Google Drive configurata (inserisci GOOGLE_OAUTH o "
-            "gcp_service_account nei Secrets, oppure usa 'Cartella sul PC / Drive Desktop')."
+            "Nessuna credenziale Google Drive valida trovata nei Secrets. "
+            "Assicurati che GCP_SERVICE_ACCOUNT sia presente nei Secrets di Streamlit."
         )
 
     try:
@@ -288,6 +284,8 @@ def _drive_lista_sottocartelle(service, parent_id: str) -> list:
             fields="nextPageToken, files(id, name, description)",
             pageToken=page_token,
             pageSize=200,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
         ).execute()
         ris.extend(resp.get("files", []))
         page_token = resp.get("nextPageToken")
@@ -305,7 +303,11 @@ def _drive_crea_cartella(service, nome: str, parent_id: str = None, description:
         meta["parents"] = [parent_id]
     if description:
         meta["description"] = description
-    return service.files().create(body=meta, fields="id, name, description").execute()
+    return service.files().create(
+        body=meta,
+        fields="id, name, description",
+        supportsAllDrives=True,
+    ).execute()
 
 
 def _drive_trova_o_crea_cartella_esatta(service, nome: str, parent_id: str = None) -> dict:
@@ -315,7 +317,14 @@ def _drive_trova_o_crea_cartella_esatta(service, nome: str, parent_id: str = Non
     )
     if parent_id:
         q = f"'{parent_id}' in parents and " + q
-    resp = service.files().list(q=q, spaces="drive", fields="files(id, name)", pageSize=10).execute()
+    resp = service.files().list(
+        q=q,
+        spaces="drive",
+        fields="files(id, name)",
+        pageSize=10,
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute()
     files = resp.get("files", [])
     if files:
         return files[0]
@@ -329,7 +338,13 @@ def _drive_carica_file(service, parent_id: str, filename: str, content_bytes: by
     q = f"'{parent_id}' in parents and trashed=false"
     esistenti = {
         f["name"]: f["id"]
-        for f in service.files().list(q=q, fields="files(id, name)", pageSize=200).execute().get("files", [])
+        for f in service.files().list(
+            q=q,
+            fields="files(id, name)",
+            pageSize=200,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute().get("files", [])
     }
     nome_finale = filename
     idx = 2
@@ -339,7 +354,12 @@ def _drive_carica_file(service, parent_id: str, filename: str, content_bytes: by
 
     media = MediaIoBaseUpload(io.BytesIO(content_bytes), mimetype=mime_type, resumable=False)
     meta = {"name": nome_finale, "parents": [parent_id]}
-    service.files().create(body=meta, media_body=media, fields="id").execute()
+    service.files().create(
+        body=meta,
+        media_body=media,
+        fields="id",
+        supportsAllDrives=True,
+    ).execute()
     return nome_finale
 
 
@@ -359,14 +379,19 @@ def salva_su_google_drive(
     if err:
         return False, err, False
 
+    sec = secrets_dict or {}
+
     try:
-        # 1. Risolvi cartella radice (può essere Link, ID o Nome cartella)
+        # Risolvi cartella radice (valore inserito, oppure GDRIVE_FOLDER_ID dai secrets)
         root_id = _estrai_drive_folder_id(drive_destinazione)
+        if not root_id:
+            fallback_sec = sec.get("GDRIVE_FOLDER_ID") or sec.get("gdrive_folder_id")
+            root_id = _estrai_drive_folder_id(fallback_sec)
+
         if not root_id:
             nome_root = _pulisci_nome_cartella(drive_destinazione or "Fatture_XML_SdI", "Fatture_XML_SdI")
             root_id = _drive_trova_o_crea_cartella_esatta(service, nome_root, parent_id=None)["id"]
 
-        # 2. Cerca cliente già esistente su Drive (P.IVA nella description o nome compatibile)
         piva_clean = re.sub(r"[^A-Za-z0-9]", "", str(cliente_piva or "")).upper()
         if piva_clean.startswith("IT") and len(piva_clean) == 13:
             piva_clean = piva_clean[2:]
@@ -394,7 +419,6 @@ def salva_su_google_drive(
             folder_cliente = _drive_crea_cartella(service, nome_cli_pulito, parent_id=root_id, description=desc_cli)
             creato_nuovo_cliente = True
 
-        # 3. Anno e Mese (01 - Gennaio .. 12 - Dicembre)
         anno, mese_nome = _estrai_anno_mese(data_documento)
         folder_anno = _drive_trova_o_crea_cartella_esatta(service, anno, parent_id=folder_cliente["id"])
 
@@ -410,7 +434,6 @@ def salva_su_google_drive(
             cartelle_mesi[mese_nome] = _drive_crea_cartella(service, mese_nome, parent_id=folder_anno["id"])
         folder_mese = cartelle_mesi[mese_nome]
 
-        # 4. Carica XML (ed eventuale PDF)
         nome_xml_finale = _drive_carica_file(
             service, folder_mese["id"], xml_filename, xml_content.encode("utf-8"), "application/xml"
         )
@@ -420,5 +443,11 @@ def salva_su_google_drive(
         percorso_rel = f"{folder_cliente['name']}/{anno}/{mese_nome}/{nome_xml_finale}"
         return True, percorso_rel, creato_nuovo_cliente
     except Exception as e:
-        return False, f"Errore Drive: {e}", False
+        msg_e = str(e)
+        if "quota" in msg_e.lower() or "exceeded" in msg_e.lower():
+            return False, (
+                "Errore quota Drive: assicurati di aver condiviso la cartella Drive "
+                "con l'email del service account impostandola come 'Editor'."
+            ), False
+        return False, f"Errore salvataggio Drive: {msg_e}", False
 # === FINE FILE archivio.py ===
