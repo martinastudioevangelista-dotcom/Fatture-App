@@ -1,7 +1,7 @@
 # === INIZIO FILE archivio.py ===
 """
-archivio.py - Gestore Archiviazione Gerarchica per Cliente / Anno / Mese (01 - Gennaio .. 12 - Dicembre)
-Legge automaticamente GCP_SERVICE_ACCOUNT (anche multiriga TOML con strict=False) e GDRIVE_FOLDER_ID.
+archivio.py - Gestore Archiviazione Gerarchica per Cliente / Anno / Mese
+Cerca il file 'service_account.json' nella cartella del programma o legge GDRIVE_FOLDER_ID.
 Riconosce automaticamente clienti già esistenti tramite P.IVA / CF e nome (evita duplicati).
 """
 
@@ -204,14 +204,12 @@ def salva_in_cartella_locale(
 
 
 # ==============================================================================
-# MODALITA' 2: GOOGLE DRIVE CLOUD (SERVICE ACCOUNT O OAUTH)
+# MODALITA' 2: GOOGLE DRIVE CLOUD (SERVICE ACCOUNT DA FILE JSON)
 # ==============================================================================
 def _ottieni_servizio_drive(secrets_dict=None):
     try:
         from googleapiclient.discovery import build
         from google.oauth2 import service_account
-        from google.oauth2.credentials import Credentials
-        from google.auth.transport.requests import Request
     except ImportError:
         return None, (
             "Librerie Google Drive mancanti. Installa in requirements.txt: "
@@ -221,83 +219,44 @@ def _ottieni_servizio_drive(secrets_dict=None):
     scopes = ["https://www.googleapis.com/auth/drive"]
     creds = None
 
-    sec = {}
-    if secrets_dict:
-        try:
-            sec.update(dict(secrets_dict))
-        except Exception:
-            pass
-    try:
-        import streamlit as st
-        if hasattr(st, "secrets"):
-            for k in st.secrets:
-                if k not in sec:
-                    sec[k] = st.secrets[k]
-    except Exception:
-        pass
-
-    # 1. Cerca Service Account (stringa JSON o dict, con strict=False per gestire gli a capo nella private_key)
-    raw_sa = None
-    for k, v in sec.items():
-        if str(k).lower() in ("gcp_service_account", "service_account", "google_service_account"):
-            raw_sa = v
-            break
-
-    if raw_sa:
-        try:
-            if isinstance(raw_sa, str):
-                s_clean = raw_sa.strip()
-                try:
-                    info_sa = json.loads(s_clean, strict=False)
-                except Exception:
-                    s_clean = re.sub(r'[\x00-\x09\x0B-\x1F\x7F]', '', s_clean)
-                    info_sa = json.loads(s_clean, strict=False)
-            elif hasattr(raw_sa, "to_dict"):
-                info_sa = raw_sa.to_dict()
-            else:
-                info_sa = dict(raw_sa)
-
-            if "private_key" in info_sa and isinstance(info_sa["private_key"], str):
-                pk = info_sa["private_key"]
-                if "\\n" in pk and "\n" not in pk:
-                    info_sa["private_key"] = pk.replace("\\n", "\n")
-
-            creds = service_account.Credentials.from_service_account_info(info_sa, scopes=scopes)
-        except Exception as e:
-            return None, f"Errore lettura GCP_SERVICE_ACCOUNT nei Secrets: {e}"
-    elif os.path.exists("service_account.json"):
+    # Cerca il file locale service_account.json
+    if os.path.exists("service_account.json"):
         try:
             creds = service_account.Credentials.from_service_account_file("service_account.json", scopes=scopes)
         except Exception as e:
-            return None, f"Errore file service_account.json: {e}"
+            return None, f"Errore lettura file service_account.json: {e}"
+    else:
+        # Se non c'è il file, prova a ricrearlo al volo se l'utente ha messo i dati nei Secrets come dizionario
+        sec = secrets_dict or {}
+        try:
+            import streamlit as st
+            if hasattr(st, "secrets"):
+                for k in st.secrets:
+                    if k not in sec:
+                        sec[k] = st.secrets[k]
+        except Exception:
+            pass
 
-    # 2. In alternativa prova GOOGLE_OAUTH
-    if not creds:
-        raw_oa = None
+        raw_sa = None
         for k, v in sec.items():
-            if str(k).lower() in ("google_oauth", "oauth"):
-                raw_oa = v
+            if str(k).lower() in ("gcp_service_account", "service_account", "google_service_account"):
+                raw_sa = v
                 break
-        if raw_oa:
+
+        if raw_sa:
             try:
-                info_oa = json.loads(raw_oa.strip(), strict=False) if isinstance(raw_oa, str) else dict(raw_oa)
-                creds = Credentials.from_authorized_user_info(info_oa, scopes)
-                if creds and creds.expired and creds.refresh_token:
-                    creds.refresh(Request())
+                info_sa = dict(raw_sa) if not isinstance(raw_sa, str) else json.loads(raw_sa.strip(), strict=False)
+                # Salva temporaneamente il file JSON così non dà mai più problemi di sintassi
+                with open("service_account.json", "w", encoding="utf-8") as jf:
+                    json.dump(info_sa, jf)
+                creds = service_account.Credentials.from_service_account_file("service_account.json", scopes=scopes)
             except Exception as e:
-                return None, f"Errore GOOGLE_OAUTH nei Secrets: {e}"
-        elif os.path.exists("token.json"):
-            try:
-                creds = Credentials.from_authorized_user_file("token.json", scopes)
-                if creds and creds.expired and creds.refresh_token:
-                    creds.refresh(Request())
-            except Exception as e:
-                return None, f"Errore token.json: {e}"
+                return None, f"Errore conversione GCP_SERVICE_ACCOUNT: {e}"
 
     if not creds:
         return None, (
-            "Nessuna credenziale Google Drive trovata nei Secrets. "
-            "Verifica che GCP_SERVICE_ACCOUNT sia presente nei Secrets di Streamlit."
+            "File 'service_account.json' non trovato nella cartella dell'app. "
+            "Carica il file JSON del tuo Service Account nella stessa cartella di app.py."
         )
 
     try:
@@ -479,7 +438,7 @@ def salva_su_google_drive(
         msg_e = str(e)
         if "404" in msg_e or "not found" in msg_e.lower():
             return False, (
-                "Cartella Drive non trovata: assicurati di aver CONDIVISO la cartella Drive "
+                "Cartella Drive non trovata: assicurati di aver CONDIVISO la tua cartella Drive "
                 "con l'email 'bot-fatture-919@ringed-prism-513018-t7.iam.gserviceaccount.com' come Editor."
             ), False
         if "quota" in msg_e.lower() or "exceeded" in msg_e.lower():
