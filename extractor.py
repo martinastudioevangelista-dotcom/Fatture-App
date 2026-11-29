@@ -1,8 +1,8 @@
 # === INIZIO FILE extractor.py ===
 """
-extractor.py - VERSIONE TURBO ANTI-429 & ANTI-503 (ALTA DISPONIBILITA' GEMINI)
-- Gestisce sia HTTP 429 (quota al minuto) sia HTTP 503 (server Google sovraccarico / high demand).
-- Salta immediatamente a server Gemini alternativi in caso di congestione.
+extractor.py - VERSIONE TURBO ANTI-429 & ANTI-503 (FILTRO RIGIDO MODELLI GEMINI)
+- Esclude rigorosamente modelli sperimentali a quota zero (es. argon, gemini-4, exp, image).
+- Usa esclusivamente i modelli stabili e ad alta capacità (gemini-2.0-flash, gemini-2.5-flash-lite, ecc.).
 - Preserva al 100% tutti i 4 parser italiani, la lettura 2D estera e le regole AdE/ECONS/CONSPAY.
 """
 
@@ -714,7 +714,7 @@ def parser_foglio_stile_sdi(testo):
         testo,
         re.IGNORECASE,
     )
-    if m_den_ced:
+    if m_den_cess:
         cess_nome = m_den_cess.group(1).strip()
 
     m_ind_cess = re.search(r"Dati del cessionario[\s\S]*?Indirizzo:\s*([^\n]+)", testo, re.IGNORECASE)
@@ -1106,7 +1106,7 @@ def _estrai_importi_multilingua(testo_ricerca: str, celle_visive: list = None):
         tail = testo_ricerca[-2500:]
         valori_valuta = []
         for m in re.finditer(
-            r"(?:(?:EUR|USD|GBP|CHF|[€$£])\s*(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})|\d+[.,]\d{2})|(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})|\d+[.,]\d{2})\s*(?:EUR|USD|GBP|CHF|[€$£]))",
+            r"(?:(?:EUR|USD|GBP|CHF|[€$£])\s*(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})|\d+[.,]\d{2})(?!\s*%)|(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})|\d+[.,]\d{2})\s*(?:EUR|USD|GBP|CHF|[€$£]))",
             tail,
             re.IGNORECASE,
         ):
@@ -1558,7 +1558,8 @@ def _scopri_modelli_gemini(api_key: str):
         "models/gemini-2.5-flash-lite",
         "models/gemini-2.0-flash-lite",
         "models/gemini-flash-latest",
-        "models/gemini-2.5-flash",
+        "models/gemini-1.5-flash-latest",
+        "models/gemini-1.5-flash",
     ]
     try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
@@ -1571,35 +1572,33 @@ def _scopri_modelli_gemini(api_key: str):
             if "generateContent" not in methods:
                 continue
             nl = name.lower()
+            # Esclude modelli sperimentali/interni a quota 0, modelli immagine, audio e tts
             if any(bad in nl for bad in (
-                "tts", "image", "embedding", "aqa", "robotics",
-                "computer-use", "audio", "native", "dialog", "veo", "imagen"
+                "argon", "gemini-4", "gemini-3", "tts", "image", "embedding",
+                "aqa", "robotics", "computer-use", "audio", "native", "dialog", "veo", "imagen", "exp"
             )):
                 continue
-            if "gemini" in nl:
+            if "gemini" in nl and "flash" in nl:
                 attivi.append(name)
 
         def score(n):
             nl = n.lower().replace("models/", "")
             if nl == "gemini-2.0-flash":
-                return (0, 0, 0, nl)
-            if nl == "gemini-flash-latest":
-                return (1, 0, 0, nl)
+                return 0
             if nl == "gemini-2.5-flash-lite":
-                return (2, 0, 1, nl)
+                return 1
             if nl == "gemini-2.0-flash-lite":
-                return (3, 0, 1, nl)
-            m_ver = re.search(r"gemini-(\d+)(?:\.(\d+))?", nl)
-            maj = int(m_ver.group(1)) if m_ver else 0
-            min_v = int(m_ver.group(2) or 0) if m_ver else 0
-            is_preview = 1 if ("preview" in nl or "exp" in nl or "-00" in nl) else 0
-            is_lite = 1 if "lite" in nl else 0
-            is_pro = 1 if "pro" in nl else 0
-            tier = 0 if not is_preview else 3
-            return (tier, is_pro, is_lite, -maj, -min_v, nl)
+                return 2
+            if nl == "gemini-flash-latest":
+                return 3
+            if nl == "gemini-1.5-flash-latest":
+                return 4
+            if nl == "gemini-1.5-flash":
+                return 5
+            return 6
 
         attivi.sort(key=score)
-        scelti = attivi[:12] if attivi else fallback
+        scelti = attivi[:6] if attivi else fallback
         if attivi:
             with _CACHE_LOCK:
                 _GEMINI_MODELS_CACHE[api_key] = scelti
@@ -1743,8 +1742,8 @@ def _chiama_ai_vision(file_bytes: bytes, filename: str, api_key: str, mime_type:
                         with _CACHE_LOCK:
                             if _PREFERRED_MODEL_BY_KEY.get(k) == m_path:
                                 _PREFERRED_MODEL_BY_KEY.pop(k, None)
-                        is_daily_zero = ("limit: 0" in msg) or ("PerDay" in msg)
-                        cool_sec = 300.0 if is_daily_zero else (20.0 if he.code == 503 else 15.0)
+                        is_daily_zero = ("limit: 0" in msg) or ("PerDay" in msg) or ("argon" in m_path)
+                        cool_sec = 86400.0 if is_daily_zero else (20.0 if he.code == 503 else 15.0)
                         if not is_daily_zero:
                             visto_congestione = True
                         with _CACHE_LOCK:
