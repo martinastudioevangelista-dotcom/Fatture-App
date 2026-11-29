@@ -1,5 +1,5 @@
 # === INIZIO FILE app.py ===
-# app.py - AI Invoice to SdI/TeamSystem CONSPAY (v3.6 Multi-Fattura + Archivio Cliente/Anno/Mese)
+# app.py - AI Invoice to SdI/TeamSystem CONSPAY (v3.7 Multi-Fattura + Archivio Service Account / Desktop)
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import io
 import zipfile
@@ -71,6 +71,12 @@ try:
 except Exception:
     secrets_dict = {}
 
+default_folder_secret = str(
+    secrets_dict.get("GDRIVE_FOLDER_ID")
+    or secrets_dict.get("gdrive_folder_id")
+    or "1MeVuUovZ3qFh8MtisRgb3tnYhzLprOX9"
+).strip()
+
 with st.sidebar:
     st.title("⚙️ Impostazioni")
     secret_key = secrets_dict.get("GEMINI_API_KEY", "")
@@ -92,9 +98,9 @@ with st.sidebar:
     )
     if modo_archivio == "Google Drive (Cloud API)":
         dest_archivio = st.text_input(
-            "Cartella Google Drive (Link, ID o Nome)",
-            value="Fatture_XML_SdI",
-            help="Account: martina.studio.evangelista@gmail.com. Puoi incollare il link della cartella Drive o scrivere un nome."
+            "Cartella Google Drive (ID o Link)",
+            value=default_folder_secret,
+            help="Cartella di martina.studio.evangelista@gmail.com condivisa con bot-fatture-919@..."
         )
     else:
         dest_archivio = st.text_input(
@@ -596,7 +602,6 @@ if len(batch_items) > 1:
                 x_name = f"{item['idx']:02d}_{x_name}"
             nomi_usati_xml.add(x_name)
             z_xml.writestr(x_name, item["xml_content"].encode("utf-8"))
-
     nomi_usati_xml = set()
     with zipfile.ZipFile(zip_all_full, "w", zipfile.ZIP_DEFLATED) as z_full:
         for item in batch_items:
@@ -610,7 +615,6 @@ if len(batch_items) > 1:
                 p_name = f"{item['idx']:02d}_{p_name}"
             nomi_usati_pdf.add(p_name)
             z_full.writestr(p_name, item["orig_bytes"])
-
     zip_only_xml.seek(0)
     zip_all_full.seek(0)
 
