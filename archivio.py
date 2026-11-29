@@ -1,7 +1,7 @@
 # === INIZIO FILE archivio.py ===
 """
 archivio.py - Gestore Archiviazione Gerarchica per Cliente / Anno / Mese (01 - Gennaio .. 12 - Dicembre)
-Legge automaticamente GCP_SERVICE_ACCOUNT e GDRIVE_FOLDER_ID dai Secrets di Streamlit.
+Legge automaticamente GCP_SERVICE_ACCOUNT (anche multiriga TOML con strict=False) e GDRIVE_FOLDER_ID.
 Riconosce automaticamente clienti già esistenti tramite P.IVA / CF e nome (evita duplicati).
 """
 
@@ -221,7 +221,6 @@ def _ottieni_servizio_drive(secrets_dict=None):
     scopes = ["https://www.googleapis.com/auth/drive"]
     creds = None
 
-    # Raccoglie i secrets sia da parametro che direttamente da st.secrets
     sec = {}
     if secrets_dict:
         try:
@@ -237,7 +236,7 @@ def _ottieni_servizio_drive(secrets_dict=None):
     except Exception:
         pass
 
-    # 1. Cerca GCP_SERVICE_ACCOUNT (qualsiasi maiuscolo/minuscolo, stringa JSON o dict)
+    # 1. Cerca Service Account (stringa JSON o dict, con strict=False per gestire gli a capo nella private_key)
     raw_sa = None
     for k, v in sec.items():
         if str(k).lower() in ("gcp_service_account", "service_account", "google_service_account"):
@@ -247,11 +246,22 @@ def _ottieni_servizio_drive(secrets_dict=None):
     if raw_sa:
         try:
             if isinstance(raw_sa, str):
-                info_sa = json.loads(raw_sa.strip())
+                s_clean = raw_sa.strip()
+                try:
+                    info_sa = json.loads(s_clean, strict=False)
+                except Exception:
+                    s_clean = re.sub(r'[\x00-\x09\x0B-\x1F\x7F]', '', s_clean)
+                    info_sa = json.loads(s_clean, strict=False)
             elif hasattr(raw_sa, "to_dict"):
                 info_sa = raw_sa.to_dict()
             else:
                 info_sa = dict(raw_sa)
+
+            if "private_key" in info_sa and isinstance(info_sa["private_key"], str):
+                pk = info_sa["private_key"]
+                if "\\n" in pk and "\n" not in pk:
+                    info_sa["private_key"] = pk.replace("\\n", "\n")
+
             creds = service_account.Credentials.from_service_account_info(info_sa, scopes=scopes)
         except Exception as e:
             return None, f"Errore lettura GCP_SERVICE_ACCOUNT nei Secrets: {e}"
@@ -270,7 +280,7 @@ def _ottieni_servizio_drive(secrets_dict=None):
                 break
         if raw_oa:
             try:
-                info_oa = json.loads(raw_oa.strip()) if isinstance(raw_oa, str) else dict(raw_oa)
+                info_oa = json.loads(raw_oa.strip(), strict=False) if isinstance(raw_oa, str) else dict(raw_oa)
                 creds = Credentials.from_authorized_user_info(info_oa, scopes)
                 if creds and creds.expired and creds.refresh_token:
                     creds.refresh(Request())
@@ -287,7 +297,7 @@ def _ottieni_servizio_drive(secrets_dict=None):
     if not creds:
         return None, (
             "Nessuna credenziale Google Drive trovata nei Secrets. "
-            "Verifica che GCP_SERVICE_ACCOUNT sia incollato nei Secrets di Streamlit."
+            "Verifica che GCP_SERVICE_ACCOUNT sia presente nei Secrets di Streamlit."
         )
 
     try:
@@ -406,7 +416,6 @@ def salva_su_google_drive(
     sec = secrets_dict or {}
 
     try:
-        # Risolvi ID cartella radice (ID/link inserito o GDRIVE_FOLDER_ID nei secrets)
         root_id = _estrai_drive_folder_id(drive_destinazione)
         if not root_id:
             fallback_sec = sec.get("GDRIVE_FOLDER_ID") or sec.get("gdrive_folder_id")
@@ -470,7 +479,7 @@ def salva_su_google_drive(
         msg_e = str(e)
         if "404" in msg_e or "not found" in msg_e.lower():
             return False, (
-                "Cartella Drive non trovata: assicurati di aver CONDIVISO la tua cartella Drive "
+                "Cartella Drive non trovata: assicurati di aver CONDIVISO la cartella Drive "
                 "con l'email 'bot-fatture-919@ringed-prism-513018-t7.iam.gserviceaccount.com' come Editor."
             ), False
         if "quota" in msg_e.lower() or "exceeded" in msg_e.lower():
