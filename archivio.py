@@ -1,7 +1,7 @@
 # === INIZIO FILE archivio.py ===
 """
 archivio.py - Gestore Archiviazione Gerarchica per Cliente / Anno / Mese
-Cerca il file 'service_account.json' nella cartella del programma o legge GDRIVE_FOLDER_ID.
+Legge SERVICE_ACCOUNT_JSON dai Secrets come stringa singola e GDRIVE_FOLDER_ID.
 Riconosce automaticamente clienti già esistenti tramite P.IVA / CF e nome (evita duplicati).
 """
 
@@ -204,7 +204,7 @@ def salva_in_cartella_locale(
 
 
 # ==============================================================================
-# MODALITA' 2: GOOGLE DRIVE CLOUD (SERVICE ACCOUNT DA FILE JSON)
+# MODALITA' 2: GOOGLE DRIVE CLOUD (SERVICE ACCOUNT DA STRINGA SECRETS)
 # ==============================================================================
 def _ottieni_servizio_drive(secrets_dict=None):
     try:
@@ -219,44 +219,54 @@ def _ottieni_servizio_drive(secrets_dict=None):
     scopes = ["https://www.googleapis.com/auth/drive"]
     creds = None
 
-    # Cerca il file locale service_account.json
-    if os.path.exists("service_account.json"):
+    sec = {}
+    if secrets_dict:
+        try:
+            sec.update(dict(secrets_dict))
+        except Exception:
+            pass
+    try:
+        import streamlit as st
+        if hasattr(st, "secrets"):
+            for k in st.secrets:
+                if k not in sec:
+                    sec[k] = st.secrets[k]
+    except Exception:
+        pass
+
+    raw_sa = None
+    for k, v in sec.items():
+        if str(k).lower() in ("service_account_json", "gcp_service_account", "service_account", "google_service_account"):
+            raw_sa = v
+            break
+
+    if raw_sa:
+        try:
+            if isinstance(raw_sa, str):
+                info_sa = json.loads(raw_sa.strip(), strict=False)
+            elif hasattr(raw_sa, "to_dict"):
+                info_sa = raw_sa.to_dict()
+            else:
+                info_sa = dict(raw_sa)
+
+            if "private_key" in info_sa and isinstance(info_sa["private_key"], str):
+                pk = info_sa["private_key"]
+                if "\\n" in pk and "\n" not in pk:
+                    info_sa["private_key"] = pk.replace("\\n", "\n")
+
+            creds = service_account.Credentials.from_service_account_info(info_sa, scopes=scopes)
+        except Exception as e:
+            return None, f"Errore lettura SERVICE_ACCOUNT_JSON nei Secrets: {e}"
+    elif os.path.exists("service_account.json"):
         try:
             creds = service_account.Credentials.from_service_account_file("service_account.json", scopes=scopes)
         except Exception as e:
-            return None, f"Errore lettura file service_account.json: {e}"
-    else:
-        # Se non c'è il file, prova a ricrearlo al volo se l'utente ha messo i dati nei Secrets come dizionario
-        sec = secrets_dict or {}
-        try:
-            import streamlit as st
-            if hasattr(st, "secrets"):
-                for k in st.secrets:
-                    if k not in sec:
-                        sec[k] = st.secrets[k]
-        except Exception:
-            pass
-
-        raw_sa = None
-        for k, v in sec.items():
-            if str(k).lower() in ("gcp_service_account", "service_account", "google_service_account"):
-                raw_sa = v
-                break
-
-        if raw_sa:
-            try:
-                info_sa = dict(raw_sa) if not isinstance(raw_sa, str) else json.loads(raw_sa.strip(), strict=False)
-                # Salva temporaneamente il file JSON così non dà mai più problemi di sintassi
-                with open("service_account.json", "w", encoding="utf-8") as jf:
-                    json.dump(info_sa, jf)
-                creds = service_account.Credentials.from_service_account_file("service_account.json", scopes=scopes)
-            except Exception as e:
-                return None, f"Errore conversione GCP_SERVICE_ACCOUNT: {e}"
+            return None, f"Errore file service_account.json: {e}"
 
     if not creds:
         return None, (
-            "File 'service_account.json' non trovato nella cartella dell'app. "
-            "Carica il file JSON del tuo Service Account nella stessa cartella di app.py."
+            "Nessuna credenziale Google Drive trovata nei Secrets. "
+            "Verifica che SERVICE_ACCOUNT_JSON sia presente nei Secrets di Streamlit."
         )
 
     try:
