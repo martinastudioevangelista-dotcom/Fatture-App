@@ -1,10 +1,7 @@
 # === INIZIO FILE archivio.py ===
 """
 archivio.py - Gestore Archiviazione Gerarchica per Cliente / Anno / Mese (01 - Gennaio .. 12 - Dicembre)
-Supporta:
-1) Service Account GCP (GCP_SERVICE_ACCOUNT nei Secrets) su cartella Google Drive condivisa.
-2) OAuth utente (GOOGLE_OAUTH).
-3) Cartella locale / Google Drive Desktop.
+Legge automaticamente GCP_SERVICE_ACCOUNT e GDRIVE_FOLDER_ID dai Secrets di Streamlit.
 Riconosce automaticamente clienti già esistenti tramite P.IVA / CF e nome (evita duplicati).
 """
 
@@ -95,7 +92,7 @@ def _estrai_drive_folder_id(val: str) -> str:
     m_id = re.search(r"[?&]id=([a-zA-Z0-9_-]{15,})", v)
     if m_id:
         return m_id.group(1)
-    if re.fullmatch(r"[a-zA-Z0-9_-]{20,}", v) and " " not in v:
+    if re.fullmatch(r"[a-zA-Z0-9_-]{15,}", v) and " " not in v:
         return v
     return ""
 
@@ -223,14 +220,36 @@ def _ottieni_servizio_drive(secrets_dict=None):
 
     scopes = ["https://www.googleapis.com/auth/drive"]
     creds = None
-    sec = secrets_dict or {}
 
-    # 1. Prova prima con Service Account (GCP_SERVICE_ACCOUNT in stringa JSON o dict)
-    raw_sa = sec.get("GCP_SERVICE_ACCOUNT") or sec.get("gcp_service_account")
+    # Raccoglie i secrets sia da parametro che direttamente da st.secrets
+    sec = {}
+    if secrets_dict:
+        try:
+            sec.update(dict(secrets_dict))
+        except Exception:
+            pass
+    try:
+        import streamlit as st
+        if hasattr(st, "secrets"):
+            for k in st.secrets:
+                if k not in sec:
+                    sec[k] = st.secrets[k]
+    except Exception:
+        pass
+
+    # 1. Cerca GCP_SERVICE_ACCOUNT (qualsiasi maiuscolo/minuscolo, stringa JSON o dict)
+    raw_sa = None
+    for k, v in sec.items():
+        if str(k).lower() in ("gcp_service_account", "service_account", "google_service_account"):
+            raw_sa = v
+            break
+
     if raw_sa:
         try:
             if isinstance(raw_sa, str):
                 info_sa = json.loads(raw_sa.strip())
+            elif hasattr(raw_sa, "to_dict"):
+                info_sa = raw_sa.to_dict()
             else:
                 info_sa = dict(raw_sa)
             creds = service_account.Credentials.from_service_account_info(info_sa, scopes=scopes)
@@ -243,27 +262,32 @@ def _ottieni_servizio_drive(secrets_dict=None):
             return None, f"Errore file service_account.json: {e}"
 
     # 2. In alternativa prova GOOGLE_OAUTH
-    if not creds and ("GOOGLE_OAUTH" in sec or "google_oauth" in sec):
-        try:
-            raw_oa = sec.get("GOOGLE_OAUTH") or sec.get("google_oauth")
-            info_oa = json.loads(raw_oa.strip()) if isinstance(raw_oa, str) else dict(raw_oa)
-            creds = Credentials.from_authorized_user_info(info_oa, scopes)
-            if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-        except Exception as e:
-            return None, f"Errore GOOGLE_OAUTH nei Secrets: {e}"
-    elif not creds and os.path.exists("token.json"):
-        try:
-            creds = Credentials.from_authorized_user_file("token.json", scopes)
-            if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-        except Exception as e:
-            return None, f"Errore token.json: {e}"
+    if not creds:
+        raw_oa = None
+        for k, v in sec.items():
+            if str(k).lower() in ("google_oauth", "oauth"):
+                raw_oa = v
+                break
+        if raw_oa:
+            try:
+                info_oa = json.loads(raw_oa.strip()) if isinstance(raw_oa, str) else dict(raw_oa)
+                creds = Credentials.from_authorized_user_info(info_oa, scopes)
+                if creds and creds.expired and creds.refresh_token:
+                    creds.refresh(Request())
+            except Exception as e:
+                return None, f"Errore GOOGLE_OAUTH nei Secrets: {e}"
+        elif os.path.exists("token.json"):
+            try:
+                creds = Credentials.from_authorized_user_file("token.json", scopes)
+                if creds and creds.expired and creds.refresh_token:
+                    creds.refresh(Request())
+            except Exception as e:
+                return None, f"Errore token.json: {e}"
 
     if not creds:
         return None, (
-            "Nessuna credenziale Google Drive valida trovata nei Secrets. "
-            "Assicurati che GCP_SERVICE_ACCOUNT sia presente nei Secrets di Streamlit."
+            "Nessuna credenziale Google Drive trovata nei Secrets. "
+            "Verifica che GCP_SERVICE_ACCOUNT sia incollato nei Secrets di Streamlit."
         )
 
     try:
@@ -382,7 +406,7 @@ def salva_su_google_drive(
     sec = secrets_dict or {}
 
     try:
-        # Risolvi cartella radice (valore inserito, oppure GDRIVE_FOLDER_ID dai secrets)
+        # Risolvi ID cartella radice (ID/link inserito o GDRIVE_FOLDER_ID nei secrets)
         root_id = _estrai_drive_folder_id(drive_destinazione)
         if not root_id:
             fallback_sec = sec.get("GDRIVE_FOLDER_ID") or sec.get("gdrive_folder_id")
@@ -444,10 +468,15 @@ def salva_su_google_drive(
         return True, percorso_rel, creato_nuovo_cliente
     except Exception as e:
         msg_e = str(e)
+        if "404" in msg_e or "not found" in msg_e.lower():
+            return False, (
+                "Cartella Drive non trovata: assicurati di aver CONDIVISO la tua cartella Drive "
+                "con l'email 'bot-fatture-919@ringed-prism-513018-t7.iam.gserviceaccount.com' come Editor."
+            ), False
         if "quota" in msg_e.lower() or "exceeded" in msg_e.lower():
             return False, (
-                "Errore quota Drive: assicurati di aver condiviso la cartella Drive "
-                "con l'email del service account impostandola come 'Editor'."
+                "Errore quota Drive: assicurati che la cartella Drive sia condivisa come 'Editor' "
+                "con bot-fatture-919@ringed-prism-513018-t7.iam.gserviceaccount.com."
             ), False
         return False, f"Errore salvataggio Drive: {msg_e}", False
 # === FINE FILE archivio.py ===
