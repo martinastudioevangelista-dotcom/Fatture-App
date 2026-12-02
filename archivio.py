@@ -84,4 +84,23 @@ def salva_in_cartella_locale(root, cli_nome, cli_piva, data_doc, xml_name, xml_c
     os.makedirs(path, exist_ok=True)
     with open(os.path.join(path, xml_name), "w", encoding="utf-8") as f: f.write(xml_cont)
     return True, path, False
+    def trova_ultimo_progressivo_fornitore(root_path: str, piva_fornitore: str) -> int:
+    """Scansiona ricorsivamente tutte le cartelle per trovare il massimo progressivo usato per questa P.IVA."""
+    root = os.path.expanduser(str(root_path or "./Archivio_Fatture_XML").strip())
+    if not os.path.exists(root): return 0
+    
+    piva_clean = re.sub(r"[^A-Za-z0-9]", "", str(piva_fornitore or "")).upper()
+    max_prog = 0
+    
+    # Pattern: IT<PIVA>_xxxxx.xml
+    pattern = re.compile(rf"IT{re.escape(piva_clean)}_(\d{{5}})\.xml", re.IGNORECASE)
+    
+    for dirpath, _, filenames in os.walk(root):
+        for f in filenames:
+            m = pattern.match(f)
+            if m:
+                prog = int(m.group(1))
+                if prog > max_prog:
+                    max_prog = prog
+    return max_prog
 # === FINE FILE archivio.py ===
