@@ -1,7 +1,7 @@
 # === INIZIO FILE extractor.py ===
 """
-extractor.py - VERSIONE STABILE CERTIFICATA COMPLETA (CON _rileva_mime_type)
-- Estrazione Fornitore / Cliente blindata e separata (nessun indirizzo fornitore sul cliente).
+extractor.py - VERSIONE STABILE CERTIFICATA COMPLETA (CON _rileva_mime_type E BLINDATURA ANAGRAFICA)
+- Separazione assoluta Fornitore vs Cliente (nessun indirizzo fornitore sul cliente).
 - Zero IVA inventata su fatture estere e reverse charge.
 - Preserva al 100% tutti i 4 parser italiani, la quadratura 2D e le regole AdE/ECONS/CONSPAY.
 """
