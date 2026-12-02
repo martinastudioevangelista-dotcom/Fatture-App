@@ -1,11 +1,14 @@
 # === INIZIO FILE app.py ===
-# app.py - AI Invoice to SdI/TeamSystem CONSPAY (v3.7 Multi-Fattura + Archivio Service Account / Desktop)
+# app.py - AI Invoice to SdI/TeamSystem CONSPAY (v3.8 Progressivo per Fornitore + Multi-Batch)
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 import io
+import os
+import re
+import threading
 import zipfile
 import pandas as pd
 import streamlit as st
-from datetime import datetime
 
 st.set_page_config(
     page_title="AI Invoice to SdI | TeamSystem CONSPAY",
@@ -13,6 +16,10 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+# Gestore Progressivi per Fornitore (Thread-Safe e persistente nella sessione)
+_PROG_LOCK = threading.Lock()
+_SESSION_SUPPLIER_PROG = {}
 
 def valida_partita_iva(piva: str, paese: str = "IT") -> bool:
     p = str(piva).strip().upper()
@@ -37,6 +44,58 @@ def valida_quadratura_fiscale(riepilogo, totale, ritenuta=0.0):
     return False, [
         f"Asimmetria: Calcolato Netto {netto_calcolato:.2f}€ (Lordo {lordo_calcolato:.2f}€) vs Dichiarato {totale:.2f}€."
     ]
+
+def _pulisci_identificativo_fornitore(piva_raw: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9]", "", str(piva_raw or "")).upper()
+    if s.startswith("IT") and len(s) == 13 and s[2:].isdigit():
+        s = s[2:]
+    return s if s else "00000000000"
+
+def _trova_ultimo_progressivo_disco(root_dir: str, id_fornitore: str) -> int:
+    """Scansiona ricorsivamente tutte le cartelle dell'archivio per trovare il progressivo più alto di questo fornitore."""
+    if not root_dir:
+        return 0
+    path_reale = os.path.expanduser(str(root_dir).strip())
+    if not os.path.exists(path_reale) or not os.path.isdir(path_reale):
+        return 0
+
+    id_clean = _pulisci_identificativo_fornitore(id_fornitore)
+    pattern = re.compile(rf"^IT{re.escape(id_clean)}_([0-9A-Za-z]{{1,5}})\.xml$", re.IGNORECASE)
+    max_p = 0
+    try:
+        for root, _, files in os.walk(path_reale):
+            for fn in files:
+                m = pattern.match(fn)
+                if m:
+                    val_str = m.group(1)
+                    if val_str.isdigit():
+                        val_num = int(val_str)
+                        if val_num > max_p:
+                            max_p = val_num
+    except Exception:
+        pass
+    return max_p
+
+def ottieni_prossimo_progressivo_fornitore(id_fornitore: str, root_dir: str = None) -> int:
+    """Restituisce il prossimo progressivo univoco per il fornitore incrementando la sequenza."""
+    id_clean = _pulisci_identificativo_fornitore(id_fornitore)
+    with _PROG_LOCK:
+        if id_clean not in _SESSION_SUPPLIER_PROG:
+            ultimo_disco = _trova_ultimo_progressivo_disco(root_dir, id_clean)
+            max_cache = 0
+            if "invoice_cache" in st.session_state:
+                pat_c = re.compile(rf"^IT{re.escape(id_clean)}_(\d{{1,5}})\.xml$", re.IGNORECASE)
+                for itm in st.session_state["invoice_cache"].values():
+                    fn = itm.get("xml_filename", "")
+                    mc = pat_c.match(fn)
+                    if mc and mc.group(1).isdigit():
+                        v = int(mc.group(1))
+                        if v > max_cache:
+                            max_cache = v
+            _SESSION_SUPPLIER_PROG[id_clean] = max(ultimo_disco, max_cache)
+
+        _SESSION_SUPPLIER_PROG[id_clean] += 1
+        return _SESSION_SUPPLIER_PROG[id_clean]
 
 try:
     from extractor import estrai_dati_fattura
@@ -74,7 +133,7 @@ except Exception:
 default_folder_secret = str(
     secrets_dict.get("GDRIVE_FOLDER_ID")
     or secrets_dict.get("gdrive_folder_id")
-    or "1MeVuUovZ3qFh8MtisRgb3tnYhzLprOX9"
+    or "1oNtoZWRX7d2icKy1qwcQiyLOzqSnrbZ3"
 ).strip()
 
 with st.sidebar:
@@ -100,7 +159,7 @@ with st.sidebar:
         dest_archivio = st.text_input(
             "Cartella Google Drive (ID o Link)",
             value=default_folder_secret,
-            help="Cartella di martina.studio.evangelista@gmail.com condivisa con bot-fatture-919@..."
+            help="Cartella di martina.studio.evangelista@gmail.com"
         )
     else:
         dest_archivio = st.text_input(
@@ -112,7 +171,7 @@ with st.sidebar:
     salva_anche_pdf = st.checkbox("Salva anche il PDF originale nel mese", value=False)
 
 st.title("🧾 AI Invoice to SdI / TeamSystem CONSPAY")
-st.caption("Fatturazione FPR12 v1.2.2 - Lettura Italia/Estero e archiviazione automatica per Cliente e Mese.")
+st.caption("Fatturazione FPR12 v1.2.2 - Progressivo per Fornitore e archiviazione per Cliente e Mese.")
 
 def genera_payload_e_xml(dati_dict, cod_dest_val, prog_idx=1):
     ced_p = dati_dict.get("cedente_paese", "IT") or "IT"
@@ -122,15 +181,20 @@ def genera_payload_e_xml(dati_dict, cod_dest_val, prog_idx=1):
     iva = float(dati_dict.get("imposta", 0.0))
     nat = str(dati_dict.get("natura", "N3.2" if (ced_p != "IT" and aliq == 0.0) else ""))
 
+    ced_piva_val = str(dati_dict.get("cedente_piva") or dati_dict.get("fornitore_piva") or "").strip()
+    id_fornitore = _pulisci_identificativo_fornitore(ced_piva_val)
+    prog_5 = f"{prog_idx:05d}"
+
     payload = {
         "tipo_documento": dati_dict.get("tipo_documento", "TD01"),
         "numero_documento": dati_dict.get("numero_documento", "1"),
+        "progressivo_invio": prog_5,
         "data_documento": dati_dict.get("data_documento", datetime.today().strftime("%Y-%m-%d")),
         "codice_destinatario": cod_dest_val,
         "regime_fiscale": dati_dict.get("regime_fiscale", "RF01" if ced_p == "IT" else "RF18"),
         "cedente_denominazione": dati_dict.get("cedente_denominazione", "FORNITORE"),
         "cedente_paese": ced_p,
-        "cedente_piva": dati_dict.get("cedente_piva", ""),
+        "cedente_piva": ced_piva_val,
         "cedente_cf": dati_dict.get("cedente_cf", ""),
         "cedente_indirizzo": dati_dict.get("cedente_indirizzo", "Via Sede 1"),
         "cedente_cap": dati_dict.get("cedente_cap", "00100"),
@@ -163,10 +227,7 @@ def genera_payload_e_xml(dati_dict, cod_dest_val, prog_idx=1):
         }]
     }
     xml_str = genera_xml_teamsystem(payload)
-    piva_trasm = str(cess_p or ("09847131217" if ced_p != "IT" else "00000000000")).strip().upper()
-    if piva_trasm.startswith("IT") and len(piva_trasm) == 13:
-        piva_trasm = piva_trasm[2:]
-    nome_file = f"IT{piva_trasm}_{prog_idx:05d}.xml"
+    nome_file = f"IT{id_fornitore}_{prog_5}.xml"
     return xml_str, nome_file, payload
 
 def archivia_singolo_item(item):
@@ -204,37 +265,51 @@ def archivia_singolo_item(item):
         pdf_bytes=pdf_b,
     )
 
-# Aggiungi questa variabile globale in cima a app.py
-_PROGRESSIVI_SESSIONE = {} 
-
-def _elabora_singolo_job(job, api_key_val, cod_dest_val):
+def _elabora_singolo_job(job, api_key_val, cod_dest_val, path_archivio_locale):
     idx, fid, orig_name, file_bytes = job
-    # ... (parte precedente del codice uguale: estrazione dati) ...
-    dati, motore, testo_raw, err_ai = estrai_dati_fattura(file_bytes, orig_name, api_key=api_key_val)
-    
-    # LOGICA PROGRESSIVO: 
-    # 1. Recupera PIVA fornitore
-    piva_f = re.sub(r"[^A-Za-z0-9]", "", str(dati.get("cedente_piva", "00000000000")))
-    
-    # 2. Trova ultimo usato su disco
-    ultimo_disco = trova_ultimo_progressivo_fornitore(dest_archivio, piva_f)
-    
-    # 3. Aggiorna in sessione per evitare doppioni nella stessa sessione
-    with _CACHE_LOCK:
-        if piva_f not in _PROGRESSIVI_SESSIONE:
-            _PROGRESSIVI_SESSIONE[piva_f] = ultimo_disco
-        _PROGRESSIVI_SESSIONE[piva_f] += 1
-        nuovo_prog = _PROGRESSIVI_SESSIONE[piva_f]
+    nome_f = orig_name.lower()
+    if nome_f.endswith(".xml") or nome_f.endswith(".p7m"):
+        dati, motore, testo_raw, err_ai = leggi_xml_fattura(file_bytes, orig_name)
+    else:
+        dati, motore, testo_raw, err_ai = estrai_dati_fattura(file_bytes, orig_name, api_key=api_key_val)
+
+    # Identificativo Fornitore per progressivo
+    ced_piva_raw = str(dati.get("cedente_piva") or dati.get("fornitore_piva") or "").strip()
+    id_forn = _pulisci_identificativo_fornitore(ced_piva_raw)
+    nuovo_prog = ottieni_prossimo_progressivo_fornitore(id_forn, root_dir=path_archivio_locale)
 
     xml_str_init, nome_xml_init, payload_init = genera_payload_e_xml(dati, cod_dest_val, prog_idx=nuovo_prog)
-    
+    ok_init, errs_init = valida_quadratura_fiscale(
+        payload_init["riepilogo_iva"], payload_init["totale_documento"], ritenuta=payload_init["ritenuta"]
+    )
+    ced_paese_i = str(dati.get("cedente_paese") or "IT")
+    if ced_piva_raw and not valida_partita_iva(ced_piva_raw, ced_paese_i):
+        errs_init.append(f"P.IVA Fornitore '{ced_piva_raw}' ({ced_paese_i}) da verificare.")
+
+    return fid, {
+        "idx": idx,
+        "fid": fid,
+        "prog_fornitore": nuovo_prog,
+        "orig_filename": orig_name,
+        "orig_bytes": file_bytes,
+        "invoice_data": dati,
+        "motore_usato": motore,
+        "testo_grezzo": testo_raw,
+        "errore_ai": err_ai,
+        "xml_content": xml_str_init,
+        "xml_filename": nome_xml_init,
+        "validation_report": (ok_init and len(errs_init) == 0, errs_init),
+        "xml_aggiornato": False,
+    }
+
 def render_scheda_fattura(item):
     fid = item["fid"]
     idx = item["idx"]
     inv = item["invoice_data"]
+    prog_num = item.get("prog_fornitore", idx)
 
     if item.get("motore_usato"):
-        st.caption(f"⚙️ Motore utilizzato: **{item['motore_usato']}**")
+        st.caption(f"⚙️ Motore utilizzato: **{item['motore_usato']}** | Progressivo Fornitore: **{prog_num:05d}**")
     if item.get("errore_ai"):
         st.warning(f"⚠️ Avviso: {item['errore_ai']}")
     if inv.get("valuta") and str(inv.get("valuta")).upper() != "EUR":
@@ -263,7 +338,7 @@ def render_scheda_fattura(item):
         for c in ["denominazione", "paese", "piva", "cf", "indirizzo", "cap", "comune", "provincia"]:
             inv[f"cedente_{c}"], inv[f"cessionario_{c}"] = inv.get(f"cessionario_{c}", ""), inv.get(f"cedente_{c}", "")
         item["invoice_data"] = inv
-        xml_agg, nome_agg, _ = genera_payload_e_xml(inv, codice_dest_default, prog_idx=idx)
+        xml_agg, nome_agg, _ = genera_payload_e_xml(inv, codice_dest_default, prog_idx=prog_num)
         item["xml_content"] = xml_agg
         item["xml_filename"] = nome_agg
         st.session_state["invoice_cache"][fid] = item
@@ -424,7 +499,7 @@ def render_scheda_fattura(item):
         inv["data_scadenza"] = scadenza_pag.strftime("%Y-%m-%d")
         inv["modalita_pagamento"] = metodo_pag
 
-        xml_nuovo, nome_nuovo, payload_nuovo = genera_payload_e_xml(inv, cod_sdi, prog_idx=idx)
+        xml_nuovo, nome_nuovo, payload_nuovo = genera_payload_e_xml(inv, cod_sdi, prog_idx=prog_num)
         quadratura_ok, errs = valida_quadratura_fiscale(
             payload_nuovo["riepilogo_iva"], payload_nuovo["totale_documento"], ritenuta=payload_nuovo["ritenuta"]
         )
@@ -530,6 +605,7 @@ if jobs:
     tot_el = len(jobs)
     has_ai_key = bool(api_key_input and len(api_key_input.strip()) > 10)
     max_w = min(3 if has_ai_key else 6, tot_el)
+    path_scan_disco = dest_archivio if modo_archivio != "Google Drive (Cloud API)" else "./Archivio_Fatture_XML"
 
     with st.status(f"Elaborazione veloce di {tot_el} fattura/e...", expanded=True) as status:
         prog_bar = st.progress(0)
@@ -538,7 +614,7 @@ if jobs:
 
         with ThreadPoolExecutor(max_workers=max_w) as executor:
             futures = [
-                executor.submit(_elabora_singolo_job, job, api_key_input, codice_dest_default)
+                executor.submit(_elabora_singolo_job, job, api_key_input, codice_dest_default, path_scan_disco)
                 for job in jobs
             ]
             for fut in as_completed(futures):
