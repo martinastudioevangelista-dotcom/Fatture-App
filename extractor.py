@@ -1,9 +1,10 @@
 # === INIZIO FILE extractor.py ===
 """
-extractor.py - VERSIONE TURBO ANTI-429 & ANTI-503 (FILTRO RIGIDO MODELLI GEMINI)
-- Esclude rigorosamente modelli sperimentali a quota zero (es. argon, gemini-4, exp, image).
-- Usa esclusivamente i modelli stabili e ad alta capacità (gemini-2.0-flash, gemini-2.5-flash-lite, ecc.).
-- Preserva al 100% tutti i 4 parser italiani, la lettura 2D estera e le regole AdE/ECONS/CONSPAY.
+extractor.py - VERSIONE TURBO ANTI-CONGESTIONE + SEPARAZIONE NOMI/INDIRIZZI + ZERO IVA INVENTATA
+- P.IVA e IBAN: algoritmo originale preservato al 100% (non toccato).
+- Separazione chirurgica tra Nome azienda e Indirizzo (nessun indirizzo nel nome, nessun indirizzo fornitore sul cliente).
+- Fatture estere / esenti: IVA forzata a 0.00€ e imponibile = totale (zero IVA e zero scorpori netti inventati).
+- Modelli Gemini: esclusi codici sperimentali a quota zero (argon, gemini-4, ecc.).
 """
 
 import base64
@@ -223,6 +224,9 @@ def parse_data_universale(testo: str, prefer_us: bool = False) -> str:
     return ""
 
 
+# ==============================================================================
+# P.IVA E IBAN: ALGORITMO ORIGINALE PRESERVATO AL 100% (NON TOCCARE)
+# ==============================================================================
 def estrai_iban_universale(testo: str) -> str:
     if not testo:
         return ""
@@ -441,6 +445,9 @@ def estrai_indirizzo_cap_comune(testo_blocco: str, paese_hint: str = ""):
     )
 
 
+# ==============================================================================
+# QUADRATURA CONTABILE RIGIDA: ZERO IVA INVENTATA SU FATTURE ESTERE/ESENTI
+# ==============================================================================
 def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
     if not isinstance(dati, dict):
         dati = {}
@@ -454,6 +461,13 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
         "IT",
     )
 
+    # Verifica automatica se la P.IVA o IBAN del cedente è estera (evita che resti 'IT' per errore)
+    ced_piva_chk = str(dati.get("cedente_piva") or dati.get("fornitore_piva") or "").strip().upper()
+    if f_paese == "IT" and len(ced_piva_chk) >= 2 and not ced_piva_chk[:2].isdigit():
+        p_cand = ced_piva_chk[:2]
+        if p_cand in EU_COUNTRIES or p_cand in ("GB", "US", "CH", "NO"):
+            f_paese = normalizza_codice_paese(p_cand, "IT")
+
     imp = pulisci_cifra(dati.get("imponibile"))
     aliq_raw = dati.get("aliquota_prevalente") if dati.get("aliquota_prevalente") is not None else dati.get("aliquota_iva")
     aliq = pulisci_cifra(aliq_raw) if aliq_raw not in (None, "") else None
@@ -463,38 +477,51 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
     acc = pulisci_cifra(dati.get("acconto"))
     natura_in = str(dati.get("natura") or "").strip()
 
-    if f_paese != "IT":
-        if tax == 0.0:
-            if imp > 0 and tot > imp + 0.02 and (aliq is None or aliq > 0):
-                tax = round(tot - imp, 2)
-                if aliq is None:
-                    aliq = round((tax / imp) * 100.0, 2)
-            else:
-                aliq = 0.0
-                tax = 0.00
-                if tot == 0.0 and imp > 0:
-                    tot = imp
-                elif imp == 0.0 and tot > 0:
-                    imp = tot
-                elif acc > 0 and imp > 0 and abs((imp - acc) - tot) <= 0.05:
+    # Riconosce chiaramente operazioni a 0% IVA / esenti / reverse charge
+    is_esente_o_zero = (
+        (aliq == 0.0) or
+        (tax == 0.0 and aliq_raw in (0, 0.0, "0", "0.0", "0%")) or
+        natura_in.upper().startswith("N") or
+        (tot > 0 and imp > 0 and abs(tot - imp) <= 0.05 and tax == 0.0) or
+        (f_paese != "IT" and tax == 0.0)
+    )
+
+    # 1. GESTIONE IVA FATTURE ESTERE ED ESENTI: NESSUNA IVA INVENTATA E NESSUNO SCORPORO FALSO
+    if is_esente_o_zero or f_paese != "IT":
+        if tax == 0.0 or is_esente_o_zero:
+            aliq = 0.0
+            tax = 0.00
+            if tot > 0 and imp == 0.0:
+                imp = tot
+            elif imp > 0 and tot == 0.0:
+                tot = imp
+            elif tot > 0 and imp > 0:
+                if acc > 0 and abs((imp - acc) - tot) <= 0.05:
                     tot = imp
                 elif acc == 0.0 and imp > tot > 0 and rit == 0.0:
                     acc = round(imp - tot, 2)
                     tot = imp
+                elif abs(tot - imp) <= 0.05:
+                    tot = imp
         else:
+            # Fattura estera con reale IVA esposta (> 0)
             if aliq is None or aliq == 0.0:
                 aliq = round((tax / imp) * 100.0, 2) if imp > 0 else 0.0
             if tot == 0.0 and imp > 0:
                 tot = round(imp + tax, 2)
             elif imp == 0.0 and tot > tax:
                 imp = round(tot - tax, 2)
-            elif acc > 0 and imp > 0 and abs(((imp + tax) - acc) - tot) <= 0.05:
-                tot = round(imp + tax, 2)
             if imp > 0 and abs(tot - (imp + tax)) > 0.02:
                 tot = round(imp + tax, 2)
     else:
+        # Fattura Italiana
         if aliq is None:
-            aliq = 22.0
+            if tot > 0 and imp > 0 and abs(tot - imp) <= 0.05:
+                aliq = 0.0
+                tax = 0.00
+            else:
+                aliq = 22.0
+
         if aliq == 0.0 or natura_in.startswith("N"):
             aliq = 0.0
             tax = 0.00
@@ -502,8 +529,6 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
                 tot = imp
             elif imp == 0.0 and tot > 0:
                 imp = tot
-            elif acc > 0 and imp > 0 and abs((imp - acc) - tot) <= 0.05:
-                tot = imp
         else:
             if imp > 0 and tax == 0.0:
                 tax = round((imp * aliq) / 100.0, 2)
@@ -519,18 +544,67 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
             if imp > 0 and tax > 0 and abs(tot - (imp + tax)) > 0.02:
                 if rit == 0.0 and acc == 0.0:
                     tot = round(imp + tax, 2)
-                elif acc > 0 and abs(((imp + tax) - acc) - tot) <= 0.05:
-                    tot = round(imp + tax, 2)
 
     if aliq is None:
         aliq = 0.0
 
+    # 2. PULIZIA E SEPARAZIONE CHIRURGICA TRA NOME E INDIRIZZO
     fn = str(
         dati.get("cedente_denominazione")
         or dati.get("fornitore_nome")
         or dati.get("fornitore")
         or "FORNITORE"
     ).strip()
+
+    f_via = str(dati.get("cedente_indirizzo") or dati.get("fornitore_indirizzo") or "").strip()
+    f_cap = str(dati.get("cedente_cap") or dati.get("fornitore_cap") or "").strip()
+    f_com = str(dati.get("cedente_comune") or dati.get("fornitore_comune") or "").strip()
+    f_prov = str(dati.get("cedente_provincia") or dati.get("fornitore_provincia") or "").strip()
+
+    # Se il nome del fornitore contiene la via accodata (es. "SGB FINANCE 69 AVENUE DE FLANDRE..."), spezza
+    pat_strade = r"\b(?:\d{1,5}[A-Za-z]?\s*,?\s+)?(?:Via|Viale|Corso|Piazza|Avenue|Ave|Rue|Street|St|Boulevard|Blvd|Strada|Road|Rd|Platz|Straße|Strasse|Weg|Calle|Allée|Chemin)\b"
+    m_spezza_f = re.search(pat_strade, fn, re.IGNORECASE)
+    if m_spezza_f and m_spezza_f.start() >= 3:
+        strada_trovata = fn[m_spezza_f.start():].strip(" ,-")
+        fn = fn[:m_spezza_f.start()].strip(" ,-")
+        if not f_via:
+            f_via = strada_trovata
+
+    m_cap_fn = re.search(r"\b\d{4,5}\b\s+[A-Za-zÀ-ÿ].*", fn)
+    if m_cap_fn and m_cap_fn.start() >= 3:
+        fn = fn[:m_cap_fn.start()].strip(" ,-")
+
+    cn = str(
+        dati.get("cessionario_denominazione")
+        or dati.get("cliente_nome")
+        or dati.get("cliente")
+        or "CLIENTE"
+    ).strip()
+
+    c_via = str(dati.get("cessionario_indirizzo") or dati.get("cliente_indirizzo") or "").strip()
+    c_cap = str(dati.get("cessionario_cap") or dati.get("cliente_cap") or "").strip()
+    c_com = str(dati.get("cessionario_comune") or dati.get("cliente_comune") or "").strip()
+    c_prov = str(dati.get("cessionario_provincia") or dati.get("cliente_provincia") or "").strip()
+
+    # Se il nome del cliente contiene la via accodata, spezza
+    m_spezza_c = re.search(pat_strade, cn, re.IGNORECASE)
+    if m_spezza_c and m_spezza_c.start() >= 3:
+        strada_c = cn[m_spezza_c.start():].strip(" ,-")
+        cn = cn[:m_spezza_c.start()].strip(" ,-")
+        if not c_via:
+            c_via = strada_c
+
+    # BLOCCO COPIA INDIRIZZO FORNITORE SUL CLIENTE:
+    # Se per errore l'indirizzo del cliente è identico a quello del fornitore (o fornitore estero e cliente italiano)
+    if c_via and f_via:
+        c_v_clean = re.sub(r"[^a-zA-Z0-9]", "", c_via).lower()
+        f_v_clean = re.sub(r"[^a-zA-Z0-9]", "", f_via).lower()
+        if c_v_clean == f_v_clean or (f_paese != "IT" and c_paese == "IT" and (f_v_clean in c_v_clean or (f_com and f_com.lower() in c_com.lower()))):
+            c_via = ""
+            c_cap = ""
+            c_com = ""
+            c_prov = ""
+
     fp = re.sub(
         r"[^0-9A-Za-z]",
         "",
@@ -547,17 +621,6 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
         if not (f_paese == "CH" and fp.startswith("CHE")):
             fp = fp[len(f_paese):]
 
-    f_via = str(dati.get("cedente_indirizzo") or dati.get("fornitore_indirizzo") or "").strip()
-    f_cap = str(dati.get("cedente_cap") or dati.get("fornitore_cap") or "").strip()
-    f_com = str(dati.get("cedente_comune") or dati.get("fornitore_comune") or "").strip()
-    f_prov = str(dati.get("cedente_provincia") or dati.get("fornitore_provincia") or "").strip()
-
-    cn = str(
-        dati.get("cessionario_denominazione")
-        or dati.get("cliente_nome")
-        or dati.get("cliente")
-        or "CLIENTE"
-    ).strip()
     cp = re.sub(
         r"[^0-9A-Za-z]",
         "",
@@ -570,11 +633,6 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
     ).upper()
     if cp.startswith("IT") and len(cp) == 13 and cp[2:].isdigit():
         cp = cp[2:]
-
-    c_via = str(dati.get("cessionario_indirizzo") or dati.get("cliente_indirizzo") or "").strip()
-    c_cap = str(dati.get("cessionario_cap") or dati.get("cliente_cap") or "").strip()
-    c_com = str(dati.get("cessionario_comune") or dati.get("cliente_comune") or "").strip()
-    c_prov = str(dati.get("cessionario_provincia") or dati.get("cliente_provincia") or "").strip()
 
     num = str(dati.get("numero_documento") or dati.get("numero") or "1").strip()
     data_raw = str(dati.get("data_documento") or dati.get("data") or "").strip()
@@ -722,7 +780,7 @@ def parser_foglio_stile_sdi(testo):
     m_cap_cess = re.search(r"Dati del cessionario[\s\S]*?CAP:\s*(\d{5})", testo, re.IGNORECASE)
     cess_cap = m_cap_cess.group(1) if m_cap_cess else ""
     m_com_cess = re.search(r"Dati del cessionario[\s\S]*?Comune:\s*([^\n]+)", testo, re.IGNORECASE)
-    cess_com = m_com_cess.group(1).strip().title() if m_com_cess else ""
+    cess_com = m_com_cess.group(1).strip().title() if m_com_ced else ""
     m_pr_cess = re.search(r"Dati del cessionario[\s\S]*?Provincia:\s*([A-Z]{2})", testo, re.IGNORECASE)
     cess_prov = m_pr_cess.group(1).upper() if m_pr_cess else ""
 
@@ -1572,7 +1630,6 @@ def _scopri_modelli_gemini(api_key: str):
             if "generateContent" not in methods:
                 continue
             nl = name.lower()
-            # Esclude modelli sperimentali/interni a quota 0, modelli immagine, audio e tts
             if any(bad in nl for bad in (
                 "argon", "gemini-4", "gemini-3", "tts", "image", "embedding",
                 "aqa", "robotics", "computer-use", "audio", "native", "dialog", "veo", "imagen", "exp"
@@ -1633,11 +1690,20 @@ def _chiama_ai_vision(file_bytes: bytes, filename: str, api_key: str, mime_type:
     prompt_universale = (
         "Sei un esperto contabile specializzato in fatturazione elettronica italiana (FPR12 SdI) e fatture estere (UE ed Extra-UE). "
         "Analizza i dati e le immagini della fattura allegata (inclusi loghi grafici, riquadri e tabelle finali), qualunque sia la lingua (EN, FR, DE, ES, IT, ecc.).\n"
-        "REGOLE CRITICHE:\n"
-        "1. CEDENTE (cedente_*): è SEMPRE il fornitore estero o italiano che EMETTE la fattura (leggi anche il nome dentro eventuali loghi grafici). Se ci sono più P.IVA nel piè di pagina (Gruppo IVA vs società), scegli quella specifica del fornitore, NON codici SEPA tipo FR75ZZZ...\n"
-        "2. CESSIONARIO (cessionario_*): è SEMPRE l'acquirente/cliente intestatario (ignora eventuali 'Adresse de livraison' / 'Ship to' diversi dal cliente). Collega al cliente la sua P.IVA anche se è in un riquadro separato ('ID TVA', 'Référence client').\n"
-        "3. CODICI: tipo_documento deve essere SOLO uno tra TD01, TD04, TD17, TD18, TD24 (MAI FPR12). modalita_pagamento deve essere un codice MP valido (MP05 bonifico, MP19 prelievo/SEPA, MP08 carta). Paesi ISO-2 (GB, GR, FR, DE, IE, US, IT).\n"
-        "4. QUADRATURA E ACCONTI: date in YYYY-MM-DD, numeri float con punto decimale. imponibile = imponibile totale fattura (es. Total HT Net se ci sono spese trasporto). totale_documento = totale lordo della fattura (Total TTC = imponibile + imposta). Se c'è un acconto/deposito già pagato ('Acompte', 'Deposit', 'Acconto'), metti quell'importo nel campo 'acconto' (altrimenti 0.0) senza sottrarlo da totale_documento. Se IVA/VAT è 0 -> imposta=0.0, aliquota_prevalente=0.0, natura='N3.2' (intra-UE) o 'N2.2' (extra-UE).\n"
+        "REGOLE CRITICHE ASSOLUTE:\n"
+        "1. CEDENTE (cedente_*): è SEMPRE il fornitore estero o italiano che EMETTE la fattura.\n"
+        "   - cedente_denominazione: inserisci SOLO la ragione sociale/nome dell'azienda (es. 'SGB FINANCE' o 'ELVSTRØM SAILS'). MAI inserire l'indirizzo, la via, il CAP o la città dentro la denominazione!\n"
+        "   - cedente_indirizzo: inserisci SOLO la via del fornitore (es. '69 AVENUE DE FLANDRE').\n"
+        "   - cedente_piva: P.IVA/VAT ID del fornitore senza prefisso paese duplicato. MAI codici SEPA tipo FR75ZZZ...\n"
+        "2. CESSIONARIO (cessionario_*): è SEMPRE l'acquirente/cliente intestatario (es. 'SRL SRL 4SALE', 'FLOREM S.R.L.', 'CASAZEN S.R.L.'). Ignora eventuali 'Adresse de livraison' / 'Ship to' se diversi dal cliente.\n"
+        "   - cessionario_denominazione: SOLO il nome del cliente.\n"
+        "   - cessionario_indirizzo: indirizzo del cliente. NON assegnare MAI l'indirizzo del fornitore al cliente!\n"
+        "3. CODICI: tipo_documento SOLO tra TD01, TD04, TD17, TD18, TD24. modalita_pagamento SOLO codice MP valido (MP05 bonifico, MP19 SEPA/prelievo, MP08 carta). Paesi ISO-2 (GB, GR, FR, DE, IE, US, IT).\n"
+        "4. QUADRATURA CONTABILE ED ESENZIONI (FONDAMENTALE):\n"
+        "   - Se la fattura è esente da IVA, a 0% IVA, canone estero o reverse charge (es. '0%', '0.00', 'exonérée', 'TVA: 0.00', 'MwSt: 0.00', 'art. 44', Intra-UE):\n"
+        "     IMPOSTA DEVE ESSERE 0.00 e ALIQUOTA_PREVALENTE DEVE ESSERE 0.0! IMPONIBILE = TOTALE_DOCUMENTO.\n"
+        "     NON inventare MAI il 22% di IVA e NON scorporare MAI importi netti fittizi se l'IVA non è esposta in fattura!\n"
+        "   - Se c'è un acconto/deposito già pagato ('Acompte', 'Deposit', 'Acconto'), metti quell'importo nel campo 'acconto' (altrimenti 0.0) e lascia in totale_documento il lordo fattura (Total TTC = imponibile + imposta).\n"
         "Rispondi ESCLUSIVAMENTE con un JSON valido (oggetto singolo) con queste chiavi esatte:\n"
         "cedente_denominazione, cedente_paese, cedente_piva, cedente_cf, cedente_indirizzo, cedente_cap, cedente_comune, cedente_provincia, "
         "cessionario_denominazione, cessionario_paese, cessionario_piva, cessionario_cf, cessionario_indirizzo, cessionario_cap, cessionario_comune, cessionario_provincia, "
