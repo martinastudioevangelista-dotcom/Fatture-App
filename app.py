@@ -1,5 +1,5 @@
 # === INIZIO FILE app.py ===
-# app.py - AI Invoice to SdI/TeamSystem CONSPAY (v3.8 Progressivo per Fornitore + Multi-Batch)
+# app.py - AI Invoice to SdI/TeamSystem CONSPAY (v3.9 Progressivo Fornitore Cloud Drive & Locale)
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import io
@@ -17,7 +17,6 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Gestore Progressivi per Fornitore (Thread-Safe e persistente nella sessione)
 _PROG_LOCK = threading.Lock()
 _SESSION_SUPPLIER_PROG = {}
 
@@ -52,7 +51,6 @@ def _pulisci_identificativo_fornitore(piva_raw: str) -> str:
     return s if s else "00000000000"
 
 def _trova_ultimo_progressivo_disco(root_dir: str, id_fornitore: str) -> int:
-    """Scansiona ricorsivamente tutte le cartelle dell'archivio per trovare il progressivo più alto di questo fornitore."""
     if not root_dir:
         return 0
     path_reale = os.path.expanduser(str(root_dir).strip())
@@ -76,12 +74,33 @@ def _trova_ultimo_progressivo_disco(root_dir: str, id_fornitore: str) -> int:
         pass
     return max_p
 
-def ottieni_prossimo_progressivo_fornitore(id_fornitore: str, root_dir: str = None) -> int:
-    """Restituisce il prossimo progressivo univoco per il fornitore incrementando la sequenza."""
+try:
+    from archivio import salva_in_cartella_locale, salva_su_google_drive, trova_ultimo_progressivo_drive
+    ARCHIVIO_OK = True
+    ARCHIVIO_ERR = ""
+except Exception as e_arch:
+    ARCHIVIO_OK = False
+    ARCHIVIO_ERR = str(e_arch)
+
+try:
+    secrets_dict = dict(st.secrets)
+except Exception:
+    secrets_dict = {}
+
+def ottieni_prossimo_progressivo_fornitore(id_fornitore: str, root_dir: str = None, modo_arch: str = None, dest_arch: str = None) -> int:
     id_clean = _pulisci_identificativo_fornitore(id_fornitore)
     with _PROG_LOCK:
         if id_clean not in _SESSION_SUPPLIER_PROG:
-            ultimo_disco = _trova_ultimo_progressivo_disco(root_dir, id_clean)
+            ultimo_trovato = 0
+            if modo_arch == "Google Drive (Cloud API)" and ARCHIVIO_OK:
+                try:
+                    ultimo_trovato = trova_ultimo_progressivo_drive(id_clean, root_id=dest_arch, secrets_dict=secrets_dict)
+                except Exception:
+                    ultimo_trovato = 0
+
+            if ultimo_trovato == 0 and root_dir:
+                ultimo_trovato = _trova_ultimo_progressivo_disco(root_dir, id_clean)
+
             max_cache = 0
             if "invoice_cache" in st.session_state:
                 pat_c = re.compile(rf"^IT{re.escape(id_clean)}_(\d{{1,5}})\.xml$", re.IGNORECASE)
@@ -92,7 +111,7 @@ def ottieni_prossimo_progressivo_fornitore(id_fornitore: str, root_dir: str = No
                         v = int(mc.group(1))
                         if v > max_cache:
                             max_cache = v
-            _SESSION_SUPPLIER_PROG[id_clean] = max(ultimo_disco, max_cache)
+            _SESSION_SUPPLIER_PROG[id_clean] = max(ultimo_trovato, max_cache)
 
         _SESSION_SUPPLIER_PROG[id_clean] += 1
         return _SESSION_SUPPLIER_PROG[id_clean]
@@ -113,22 +132,9 @@ except Exception:
 
 from xml_generator import genera_xml_teamsystem
 
-try:
-    from archivio import salva_in_cartella_locale, salva_su_google_drive
-    ARCHIVIO_OK = True
-    ARCHIVIO_ERR = ""
-except Exception as e_arch:
-    ARCHIVIO_OK = False
-    ARCHIVIO_ERR = str(e_arch)
-
 for k in ["invoice_cache", "batch_order"]:
     if k not in st.session_state:
         st.session_state[k] = {} if k == "invoice_cache" else []
-
-try:
-    secrets_dict = dict(st.secrets)
-except Exception:
-    secrets_dict = {}
 
 default_folder_secret = str(
     secrets_dict.get("GDRIVE_FOLDER_ID")
@@ -171,7 +177,7 @@ with st.sidebar:
     salva_anche_pdf = st.checkbox("Salva anche il PDF originale nel mese", value=False)
 
 st.title("🧾 AI Invoice to SdI / TeamSystem CONSPAY")
-st.caption("Fatturazione FPR12 v1.2.2 - Progressivo per Fornitore e archiviazione per Cliente e Mese.")
+st.caption("Fatturazione FPR12 v1.2.2 - Progressivo Fornitore nel Cloud e archiviazione per Cliente/Mese.")
 
 def genera_payload_e_xml(dati_dict, cod_dest_val, prog_idx=1):
     ced_p = dati_dict.get("cedente_paese", "IT") or "IT"
@@ -265,7 +271,7 @@ def archivia_singolo_item(item):
         pdf_bytes=pdf_b,
     )
 
-def _elabora_singolo_job(job, api_key_val, cod_dest_val, path_archivio_locale):
+def _elabora_singolo_job(job, api_key_val, cod_dest_val, path_archivio_locale, modo_arch, dest_arch):
     idx, fid, orig_name, file_bytes = job
     nome_f = orig_name.lower()
     if nome_f.endswith(".xml") or nome_f.endswith(".p7m"):
@@ -273,10 +279,14 @@ def _elabora_singolo_job(job, api_key_val, cod_dest_val, path_archivio_locale):
     else:
         dati, motore, testo_raw, err_ai = estrai_dati_fattura(file_bytes, orig_name, api_key=api_key_val)
 
-    # Identificativo Fornitore per progressivo
     ced_piva_raw = str(dati.get("cedente_piva") or dati.get("fornitore_piva") or "").strip()
     id_forn = _pulisci_identificativo_fornitore(ced_piva_raw)
-    nuovo_prog = ottieni_prossimo_progressivo_fornitore(id_forn, root_dir=path_archivio_locale)
+    nuovo_prog = ottieni_prossimo_progressivo_fornitore(
+        id_forn,
+        root_dir=path_archivio_locale,
+        modo_arch=modo_arch,
+        dest_arch=dest_arch
+    )
 
     xml_str_init, nome_xml_init, payload_init = genera_payload_e_xml(dati, cod_dest_val, prog_idx=nuovo_prog)
     ok_init, errs_init = valida_quadratura_fiscale(
@@ -614,7 +624,15 @@ if jobs:
 
         with ThreadPoolExecutor(max_workers=max_w) as executor:
             futures = [
-                executor.submit(_elabora_singolo_job, job, api_key_input, codice_dest_default, path_scan_disco)
+                executor.submit(
+                    _elabora_singolo_job,
+                    job,
+                    api_key_input,
+                    codice_dest_default,
+                    path_scan_disco,
+                    modo_archivio,
+                    dest_archivio
+                )
                 for job in jobs
             ]
             for fut in as_completed(futures):
