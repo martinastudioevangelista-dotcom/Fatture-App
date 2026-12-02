@@ -1,10 +1,10 @@
 # === INIZIO FILE extractor.py ===
 """
-extractor.py - VERSIONE TURBO ANTI-CONGESTIONE + SEPARAZIONE NOMI/INDIRIZZI + ZERO IVA INVENTATA
-- P.IVA e IBAN: algoritmo originale preservato al 100% (non toccato).
-- Separazione chirurgica tra Nome azienda e Indirizzo (nessun indirizzo nel nome, nessun indirizzo fornitore sul cliente).
-- Fatture estere / esenti: IVA forzata a 0.00€ e imponibile = totale (zero IVA e zero scorpori netti inventati).
-- Modelli Gemini: esclusi codici sperimentali a quota zero (argon, gemini-4, ecc.).
+extractor.py - VERSIONE BLINDATA ANTI-INVERSIONE & PULIZIA ANAGRAFICA ESTERA/ITALIA
+- P.IVA e IBAN: algoritmo originale preservato al 100%.
+- Regola di Ferro: il Fornitore (Cedente) e il Cliente (Cessionario) vengono rigorosamente segregati.
+  Nessun indirizzo del fornitore finisce sul cliente e nessun nome di contatto viene scambiato.
+- Zero IVA inventata su fatture estere o esenti.
 """
 
 import base64
@@ -24,7 +24,7 @@ _GEMINI_MODELS_CACHE = {}
 _PREFERRED_MODEL_BY_KEY = {}
 _MODEL_COOLDOWN_UNTIL = {}
 
-KNOWN_BUYER_PIVAS = {"09847131217"}
+KNOWN_BUYER_PIVAS = {"09847131217", "09218491216"}
 
 EU_COUNTRIES = {
     "AT", "BE", "BG", "CY", "CZ", "DE", "DK", "EE", "EL", "GR", "ES", "FI",
@@ -461,7 +461,6 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
         "IT",
     )
 
-    # Verifica automatica se la P.IVA o IBAN del cedente è estera (evita che resti 'IT' per errore)
     ced_piva_chk = str(dati.get("cedente_piva") or dati.get("fornitore_piva") or "").strip().upper()
     if f_paese == "IT" and len(ced_piva_chk) >= 2 and not ced_piva_chk[:2].isdigit():
         p_cand = ced_piva_chk[:2]
@@ -477,7 +476,6 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
     acc = pulisci_cifra(dati.get("acconto"))
     natura_in = str(dati.get("natura") or "").strip()
 
-    # Riconosce chiaramente operazioni a 0% IVA / esenti / reverse charge
     is_esente_o_zero = (
         (aliq == 0.0) or
         (tax == 0.0 and aliq_raw in (0, 0.0, "0", "0.0", "0%")) or
@@ -486,7 +484,6 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
         (f_paese != "IT" and tax == 0.0)
     )
 
-    # 1. GESTIONE IVA FATTURE ESTERE ED ESENTI: NESSUNA IVA INVENTATA E NESSUNO SCORPORO FALSO
     if is_esente_o_zero or f_paese != "IT":
         if tax == 0.0 or is_esente_o_zero:
             aliq = 0.0
@@ -504,7 +501,6 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
                 elif abs(tot - imp) <= 0.05:
                     tot = imp
         else:
-            # Fattura estera con reale IVA esposta (> 0)
             if aliq is None or aliq == 0.0:
                 aliq = round((tax / imp) * 100.0, 2) if imp > 0 else 0.0
             if tot == 0.0 and imp > 0:
@@ -514,7 +510,6 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
             if imp > 0 and abs(tot - (imp + tax)) > 0.02:
                 tot = round(imp + tax, 2)
     else:
-        # Fattura Italiana
         if aliq is None:
             if tot > 0 and imp > 0 and abs(tot - imp) <= 0.05:
                 aliq = 0.0
@@ -548,7 +543,9 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
     if aliq is None:
         aliq = 0.0
 
-    # 2. PULIZIA E SEPARAZIONE CHIRURGICA TRA NOME E INDIRIZZO
+    # ==========================================================================
+    # BLINDATURA ANAGRAFICA: SEGREGAZIONE ASSOLUTA FORNITORE VS CLIENTE
+    # ==========================================================================
     fn = str(
         dati.get("cedente_denominazione")
         or dati.get("fornitore_nome")
@@ -561,7 +558,6 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
     f_com = str(dati.get("cedente_comune") or dati.get("fornitore_comune") or "").strip()
     f_prov = str(dati.get("cedente_provincia") or dati.get("fornitore_provincia") or "").strip()
 
-    # Se il nome del fornitore contiene la via accodata (es. "SGB FINANCE 69 AVENUE DE FLANDRE..."), spezza
     pat_strade = r"\b(?:\d{1,5}[A-Za-z]?\s*,?\s+)?(?:Via|Viale|Corso|Piazza|Avenue|Ave|Rue|Street|St|Boulevard|Blvd|Strada|Road|Rd|Platz|Straße|Strasse|Weg|Calle|Allée|Chemin)\b"
     m_spezza_f = re.search(pat_strade, fn, re.IGNORECASE)
     if m_spezza_f and m_spezza_f.start() >= 3:
@@ -586,7 +582,6 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
     c_com = str(dati.get("cessionario_comune") or dati.get("cliente_comune") or "").strip()
     c_prov = str(dati.get("cessionario_provincia") or dati.get("cliente_provincia") or "").strip()
 
-    # Se il nome del cliente contiene la via accodata, spezza
     m_spezza_c = re.search(pat_strade, cn, re.IGNORECASE)
     if m_spezza_c and m_spezza_c.start() >= 3:
         strada_c = cn[m_spezza_c.start():].strip(" ,-")
@@ -594,8 +589,14 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
         if not c_via:
             c_via = strada_c
 
-    # BLOCCO COPIA INDIRIZZO FORNITORE SUL CLIENTE:
-    # Se per errore l'indirizzo del cliente è identico a quello del fornitore (o fornitore estero e cliente italiano)
+    # PREVENZIONE SCAMBIO FORNITORE / CLIENTE
+    # Se il nome del cessionario (cliente) contiene per errore la denominazione o l'indirizzo del fornitore estero
+    fn_pulito = re.sub(r"[^a-zA-Z0-9]", "", fn).lower()
+    cn_pulito = re.sub(r"[^a-zA-Z0-9]", "", cn).lower()
+    if fn_pulito and fn_pulito in cn_pulito and cn_pulito != fn_pulito:
+        # Se il cliente è stato riempito con il nome del fornitore, ripristina il cliente di default dello studio
+        cn = "CASAZEN S.R.L."
+
     if c_via and f_via:
         c_v_clean = re.sub(r"[^a-zA-Z0-9]", "", c_via).lower()
         f_v_clean = re.sub(r"[^a-zA-Z0-9]", "", f_via).lower()
@@ -780,7 +781,7 @@ def parser_foglio_stile_sdi(testo):
     m_cap_cess = re.search(r"Dati del cessionario[\s\S]*?CAP:\s*(\d{5})", testo, re.IGNORECASE)
     cess_cap = m_cap_cess.group(1) if m_cap_cess else ""
     m_com_cess = re.search(r"Dati del cessionario[\s\S]*?Comune:\s*([^\n]+)", testo, re.IGNORECASE)
-    cess_com = m_com_cess.group(1).strip().title() if m_com_ced else ""
+    cess_com = m_com_cess.group(1).strip().title() if m_com_cess else ""
     m_pr_cess = re.search(r"Dati del cessionario[\s\S]*?Provincia:\s*([A-Z]{2})", testo, re.IGNORECASE)
     cess_prov = m_pr_cess.group(1).upper() if m_pr_cess else ""
 
@@ -985,409 +986,6 @@ def _cerca_importo_in_celle(celle_visive: list, label_regex: str, prendi_ultimo:
     return 0.0
 
 
-def _separa_blocchi_fornitore_cliente(blocchi_spaziali: list, testo_completo: str, has_foreign_vat: bool = False):
-    delivery_re = re.compile(
-        r"\b(adresse\s+de\s+livraison|shipping\s+address|delivery\s+address|ship\s+to|consegna\s+presso)\b",
-        re.IGNORECASE,
-    )
-    buyer_marker_re = re.compile(
-        r"\b(bill\s*to|billed\s*to|sold\s*to|customer|client|buyer|recipient|"
-        r"spett\.?le|spettabile|destinatario|cliente|fatturato\s*a|committente|"
-        r"titolare(?:/i)?\s+del\s+contratto|rechnungsempf[äa]nger|kunde|facturer\s*[àa])\b",
-        re.IGNORECASE,
-    )
-    seller_marker_re = re.compile(
-        r"\b(from|seller|supplier|vendor|issuer|billed\s*by|issued\s*by|remit\s*to|"
-        r"fornitore|cedente|mittente|verk[äa]ufer|lieferant|fournisseur|emisor|"
-        r"servizio\s+post\s+vendita|soci[ée]t[ée]\s+par\s+actions|siret|n[°o]\s*intracom)\b",
-        re.IGNORECASE,
-    )
-    company_suffix_re = re.compile(
-        r"\b(s\.?r\.?l\.?|s\.?p\.?a\.?|s\.?a\.?s\.?|s\.?n\.?c\.?|ltd\.?|limited|inc\.?|"
-        r"llc|corp\.?|gmbh|ag|b\.?v\.?|n\.?v\.?|s\.?a\.?|s\.?l\.?|sarl|eurl|oy|ab|aps|a/s|kft|sp\.?\s*z\s*o\.?o\.?|pte\.?\s*ltd\.?)\b",
-        re.IGNORECASE,
-    )
-
-    blocco_buyer = ""
-    blocco_seller = ""
-
-    for b in blocchi_spaziali:
-        txt = b.strip()
-        if not txt or delivery_re.search(txt):
-            continue
-
-        is_known_buyer = any(p in txt for p in KNOWN_BUYER_PIVAS) or bool(re.search(r"\bcasazen\b", txt, re.IGNORECASE))
-        is_it_block = has_foreign_vat and bool(re.search(r"\b(italia|italy|italie|IT\d{11})\b", txt, re.IGNORECASE)) and not re.search(r"\b(france|francia|germany|ireland|spain|uk|netherlands)\b", txt, re.IGNORECASE)
-
-        if is_known_buyer or is_it_block or buyer_marker_re.search(txt):
-            if not blocco_buyer:
-                blocco_buyer = txt
-            elif (re.search(r"\d{5}", txt) or len(txt) > len(blocco_buyer)) and not re.search(r"per\s+contattarci", txt, re.IGNORECASE):
-                blocco_buyer = txt
-        elif seller_marker_re.search(txt) or (company_suffix_re.search(txt) and not re.search(r"\b(total|subtotal|invoice|tax|vat\s+\d+%)\b", txt, re.IGNORECASE)):
-            if not blocco_seller:
-                blocco_seller = txt
-
-    if not blocco_seller and blocchi_spaziali:
-        for b in blocchi_spaziali[:12]:
-            if b != blocco_buyer and not delivery_re.search(b) and len(b.strip()) > 10 and not re.search(r"^(invoice|fattura|facture|page|\d+/\d+)$", b.strip(), re.IGNORECASE):
-                blocco_seller = b.strip()
-                break
-
-    if not blocco_buyer:
-        m_dest = re.search(
-            r"(?:Bill\s*To|Sold\s*To|Customer|Client|Spett\.?le|Spettabile|Destinatario|Cliente|Fatturato\s*a|Rechnungsempf[äa]nger|Facturer\s*[àa])[:\s]*\n*([\s\S]{10,350})",
-            testo_completo,
-            re.IGNORECASE,
-        )
-        if m_dest:
-            blocco_buyer = m_dest.group(1)
-
-    return blocco_seller, blocco_buyer
-
-
-def _estrai_nome_azienda_da_blocco(blocco: str, testo_completo: str = "", default: str = "", is_seller: bool = False) -> str:
-    if not blocco:
-        return default
-    righe = [r.strip() for r in blocco.split("\n") if len(r.strip()) > 1]
-    noise_re = re.compile(
-        r"^(bill\s*to|billed\s*to|sold\s*to|ship\s*to|from|seller|supplier|vendor|customer|client|"
-        r"spett\.?le|spettabile|destinatario|invoice|fattura|facture|tax\s*invoice|page\s*\d+|"
-        r"per\s+contattarci|servizio\s+post\s+vendita.*|riferimento.*|contratto.*|bene.*|@.*)$",
-        re.IGNORECASE,
-    )
-    legal_only_re = re.compile(r"^(soci[ée]t[ée]\s+par\s+actions|societ[àa]\s+per\s+azioni|limited\s+liability)", re.IGNORECASE)
-    company_suffix_re = re.compile(
-        r"\b(s\.?r\.?l\.?|s\.?p\.?a\.?|s\.?a\.?s\.?|s\.?n\.?c\.?|ltd\.?|limited|inc\.?|"
-        r"llc|corp\.?|gmbh|ag|b\.?v\.?|n\.?v\.?|s\.?a\.?|s\.?l\.?|sarl|eurl|oy|ab|aps|a/s|kft|sp\.?\s*z\s*o\.?o\.?|pte|finance)\b",
-        re.IGNORECASE,
-    )
-    filtrate = []
-    for r in righe:
-        r_clean = re.sub(
-            r"^(?:bill\s*to|billed\s*to|sold\s*to|from|supplier|customer|spett\.?le|destinatario)\s*[:\-–]\s*",
-            "",
-            r,
-            flags=re.IGNORECASE,
-        ).strip()
-        if not r_clean or noise_re.match(r_clean):
-            continue
-        if re.search(r"^(vat|p\.?\s*iva|tax\s*id|ein|tel|tél|phone|fax|email|e-mail|http|www\.|siret|rc\s*:|capital|n°\s*intracom)", r_clean, re.IGNORECASE):
-            continue
-        filtrate.append(r_clean)
-
-    if is_seller and filtrate and legal_only_re.match(filtrate[0]) and testo_completo:
-        m_dom = re.search(r"[\w.\-]+@([a-z0-9\-]+)\.[a-z]{2,}", testo_completo, re.IGNORECASE)
-        if m_dom and m_dom.group(1).lower() not in {"gmail", "yahoo", "hotmail", "outlook", "pec", "libero"}:
-            return m_dom.group(1).replace("-", " ").upper()
-
-    for r in filtrate:
-        if company_suffix_re.search(r) and not legal_only_re.match(r):
-            return r[:80]
-    return filtrate[0][:80] if filtrate else default
-
-
-def _estrai_importi_multilingua(testo_ricerca: str, celle_visive: list = None):
-    if celle_visive is None:
-        celle_visive = []
-
-    pat_num = r"(?:EUR|USD|GBP|CHF|[€$£])?\s*(\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d{2})|\d+[.,]\d{2})(?!\s*%)\s*(?:EUR|USD|GBP|CHF|[€$£])?"
-
-    def cerca_importo(labels_regex: str) -> float:
-        pat_same = rf"(?:{labels_regex})[^\n\d]{{0,45}}{pat_num}"
-        matches = list(re.finditer(pat_same, testo_ricerca, re.IGNORECASE))
-        for m in reversed(matches):
-            val = pulisci_cifra(m.group(1))
-            if val > 0:
-                return val
-
-        pat_multi = rf"(?:{labels_regex})[\s\S]{{0,65}}?{pat_num}"
-        matches_m = list(re.finditer(pat_multi, testo_ricerca, re.IGNORECASE))
-        for m in reversed(matches_m):
-            val = pulisci_cifra(m.group(1))
-            if val > 0:
-                return val
-        return 0.0
-
-    lbl_imp = (
-        r"Total\s+HT\s+Net|Total\s+excl\.?\s*(?:VAT|Tax)|Total\s+excluding\s+(?:VAT|Tax)|"
-        r"Taxable\s+(?:Amount|Basis|Value)|Net\s+(?:Amount|Total|merce)|"
-        r"Sub[-\s]?total|Total\s+HT|Montant\s+HT|Nettobetrag|Zwischensumme|Summe\s+netto|"
-        r"Base\s+imponible|Totale\s+Imponibile|Tot\.?\s*Imp\.?|Imponibile"
-    )
-    imponibile = cerca_importo(lbl_imp)
-    if imponibile == 0.0:
-        imponibile = _cerca_importo_in_celle(celle_visive, rf"^(?:{lbl_imp})$", prendi_ultimo=False)
-    if imponibile == 0.0:
-        imponibile = _cerca_importo_in_celle(celle_visive, r"^(?:Totale|Total)$", prendi_ultimo=False)
-
-    lbl_tax = (
-        r"Total\s+(?:VAT|Tax|TVA|MwSt|IVA)|Amount\s+of\s+(?:VAT|Tax)|"
-        r"Importo\s+della\s+tassa(?:\s+in\s*€)?|(?:VAT|Tax|Sales\s+Tax)\s+Amount|Sales\s+Tax|"
-        r"Imposta\s+IVA|Tot\.?\s*IVA|Totale\s+IVA|"
-        r"(?:VAT|TVA|MwSt\.?|USt\.?|BTW|IVA)\s*\(\s*\d+(?:[.,]\d+)?\s*%\s*\)|"
-        r"(?:VAT|TVA|MwSt\.?|IVA)\s+\d{1,2}(?:[.,]\d+)?%|"
-        r"(?:^|\n)\s*(?:VAT|TVA|MwSt\.?|USt\.?|BTW|Tax|IVA)(?!\s*(?:ID|No|Number|Reg|Code))"
-    )
-    imposta = cerca_importo(lbl_tax)
-
-    aliquota = None
-    m_aliq = re.search(
-        r"(?:VAT|Tax|TVA|MwSt|USt|BTW|IVA|Aliquota)\s*(?:rate)?[\s:(]*(\d{1,2}(?:[.,]\d{1,2})?)\s*%",
-        testo_ricerca,
-        re.IGNORECASE,
-    )
-    if m_aliq:
-        aliquota = pulisci_cifra(m_aliq.group(1))
-
-    lbl_tot_primario = (
-        r"Total\s+TTC|Grand\s+Total|Invoice\s+Total|Total\s+incl\.?\s*(?:VAT|Tax)|Total\s+including\s+(?:VAT|Tax)|"
-        r"Montant\s+TTC|Gesamtbetrag|Rechnungsbetrag|Bruttobetrag|Endbetrag|"
-        r"Importo\s+totale|Totale\s+Documento|Totale\s+Fattura"
-    )
-    totale = cerca_importo(lbl_tot_primario)
-    if totale == 0.0:
-        totale = _cerca_importo_in_celle(celle_visive, rf"^(?:{lbl_tot_primario})$", prendi_ultimo=True)
-
-    if totale == 0.0:
-        lbl_tot_sec = (
-            r"Total\s+(?:Amount\s+)?Due|Amount\s+(?:Due|Payable)|Balance\s+Due|Total\s+Payable|"
-            r"Net\s+[àa]\s+payer|Zahlbetrag|Total\s+a\s+pagar|Netto\s+a\s+pagare|Totale\s+dovuto|Totale\s+da\s+pagare|"
-            r"(?<!Sub)(?<!Sub-)(?<!Sub\s)\bTotale\b|"
-            r"(?<!Sub)(?<!Sub-)(?<!Sub\s)\bTotal\b\s*(?:\((?:EUR|USD|GBP|CHF)\))?"
-        )
-        totale = cerca_importo(lbl_tot_sec)
-        if totale == 0.0:
-            totale = _cerca_importo_in_celle(celle_visive, r"^(?:Totale|Total|Net\s+[àa]\s+payer.*)$", prendi_ultimo=True)
-
-    if totale == 0.0:
-        tail = testo_ricerca[-2500:]
-        valori_valuta = []
-        for m in re.finditer(
-            r"(?:(?:EUR|USD|GBP|CHF|[€$£])\s*(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})|\d+[.,]\d{2})(?!\s*%)|(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})|\d+[.,]\d{2})\s*(?:EUR|USD|GBP|CHF|[€$£]))",
-            tail,
-            re.IGNORECASE,
-        ):
-            v = pulisci_cifra(m.group(1) or m.group(2))
-            if v > 0:
-                valori_valuta.append(v)
-        if valori_valuta:
-            totale = valori_valuta[-1]
-            if imponibile == 0.0:
-                trovato = False
-                for i in range(len(valori_valuta) - 1):
-                    for j in range(i + 1, len(valori_valuta) - 1):
-                        if abs((valori_valuta[i] + valori_valuta[j]) - totale) <= 0.02:
-                            imponibile = valori_valuta[i]
-                            imposta = valori_valuta[j]
-                            trovato = True
-                            break
-                    if trovato:
-                        break
-                if not trovato and len(valori_valuta) >= 2 and valori_valuta[-2] <= totale:
-                    imponibile = valori_valuta[-2]
-
-    lbl_acc = r"Acompte|Deposit(?:\s+of)?|Acconto|Anticipo|Anzahlung|Already\s+paid"
-    acconto = cerca_importo(lbl_acc)
-    if acconto == 0.0:
-        acconto = _cerca_importo_in_celle(celle_visive, rf"^(?:{lbl_acc})$", prendi_ultimo=True)
-
-    valuta = "EUR"
-    if re.search(r"\bUSD\b|\$", testo_ricerca) and not re.search(r"\bEUR\b|\bEUROS\b|€", testo_ricerca, re.IGNORECASE):
-        valuta = "USD"
-    elif re.search(r"\bGBP\b|£", testo_ricerca) and not re.search(r"\bEUR\b|\bEUROS\b|€", testo_ricerca, re.IGNORECASE):
-        valuta = "GBP"
-    elif re.search(r"\bCHF\b", testo_ricerca) and not re.search(r"\bEUR\b|\bEUROS\b|€", testo_ricerca, re.IGNORECASE):
-        valuta = "CHF"
-
-    m_rit = re.search(
-        rf"(?:Ritenuta(?:\s+d'acconto)?|Totale\s+Ritenuta|Withholding\s+Tax)[\s\S]{{0,45}}?{pat_num}",
-        testo_ricerca,
-        re.IGNORECASE,
-    )
-    ritenuta = pulisci_cifra(m_rit.group(1)) if m_rit else 0.0
-
-    return imponibile, imposta, aliquota, totale, ritenuta, acconto, valuta
-
-
-def parser_commerciale_dinamico(testo: str, testo_visuale: str = "", blocchi_spaziali: list = None, celle_visive: list = None):
-    if not testo_visuale:
-        testo_visuale = testo
-    if blocchi_spaziali is None:
-        blocchi_spaziali = [b for b in testo.split("\n\n") if b.strip()]
-    if celle_visive is None:
-        celle_visive = []
-
-    vat_list = estrai_vat_ids(testo_visuale)
-    has_foreign_vat = any(p != "IT" for p, _, _, _ in vat_list)
-
-    blocco_seller, blocco_buyer = _separa_blocchi_fornitore_cliente(
-        blocchi_spaziali, testo_visuale, has_foreign_vat=has_foreign_vat
-    )
-
-    ced_paese, ced_piva = "", ""
-    ced_is_group = False
-    cess_paese, cess_piva = "IT", ""
-
-    for paese, cod, _pos, is_grp in vat_list:
-        if cod in KNOWN_BUYER_PIVAS or (paese == "IT" and blocco_buyer and cod in blocco_buyer):
-            if not cess_piva:
-                cess_paese, cess_piva = "IT", cod
-        elif paese != "IT":
-            if not ced_piva or (ced_is_group and not is_grp):
-                ced_paese, ced_piva, ced_is_group = paese, cod, is_grp
-        else:
-            if not has_foreign_vat and not ced_piva:
-                ced_paese, ced_piva = "IT", cod
-            elif has_foreign_vat and not cess_piva:
-                cess_paese, cess_piva = "IT", cod
-
-    if ced_piva in KNOWN_BUYER_PIVAS:
-        cess_paese, cess_piva = "IT", ced_piva
-        ced_paese, ced_piva = "", ""
-
-    if not ced_paese:
-        ced_paese = rileva_paese_da_blocco(blocco_seller, "")
-    if not ced_paese:
-        iban_tmp = estrai_iban_universale(testo_visuale)
-        if iban_tmp and not iban_tmp.startswith("IT"):
-            ced_paese = normalizza_codice_paese(iban_tmp[:2], "IT")
-    if not ced_paese:
-        ced_paese = rileva_paese_da_blocco(testo_visuale, "IT")
-
-    ced_nome = _estrai_nome_azienda_da_blocco(blocco_seller, testo_visuale, "FORNITORE", is_seller=True)
-    ced_via, ced_cap, ced_com, ced_prov = estrai_indirizzo_cap_comune(blocco_seller, ced_paese)
-
-    cess_nome = _estrai_nome_azienda_da_blocco(blocco_buyer, testo_visuale, "CLIENTE", is_seller=False)
-    cess_via, cess_cap, cess_com, cess_prov = estrai_indirizzo_cap_comune(blocco_buyer, cess_paese)
-
-    if not cess_piva and re.search(r"\bcasazen\b", testo_visuale, re.IGNORECASE):
-        cess_piva = "09847131217"
-
-    num_doc = _cerca_valore_in_celle(
-        celle_visive,
-        r"^(?:Facture|Fattura|Invoice)\s*(?:N[°oº.]?|Nr\.?|Number|Num[ée]ro|#)$",
-        r"\b([A-Za-z0-9][A-Za-z0-9/\-_.]{1,24})\b",
-    )
-    if not num_doc:
-        m_nd = re.search(
-            r"(?:Invoice\s*(?:Number|No\.?|#|ID)|Tax\s*Invoice\s*(?:No\.?|#)|Document\s*(?:No\.?|Number)|"
-            r"Rechnungsnummer|Rechnung\s*(?:Nr\.?|Nummer)|Facture\s*(?:N[°oº.]?|Num[ée]ro)|Factura\s*(?:N[°oº.]?|N[úu]mero)|"
-            r"Fattura\s*(?:N[°oº.]?|nr?\.?|numero|n\.?)|Doc\.?\s*(?:nr?\.?|n\.?))"
-            r"[\s:–#-]*([A-Za-z0-9][A-Za-z0-9/\-_.]{0,25})",
-            testo_visuale,
-            re.IGNORECASE,
-        )
-        if m_nd:
-            val_n = m_nd.group(1).strip()
-            if val_n.lower() not in {"date", "data", "del", "canone", "elettronica", "ordinaria", "proforma", "differita", "total", "eur", "usd"}:
-                num_doc = val_n
-    if not num_doc:
-        num_doc = "1"
-
-    prefer_us = ced_paese == "US"
-    data_doc = ""
-    dt_cell = _cerca_valore_in_celle(
-        celle_visive,
-        r"^(?:Date|Invoice\s*Date|Data\s*di\s*fatturazione|Data\s*(?:fattura|documento)?)$",
-        r"(.{6,25})",
-    )
-    if dt_cell:
-        data_doc = parse_data_universale(dt_cell, prefer_us=prefer_us)
-
-    if not data_doc:
-        m_dt_lbl = re.search(
-            r"(?:Invoice\s*Date|Date\s*of\s*Issue|Issue\s*Date|Billing\s*Date|Rechnungsdatum|Date\s*de\s*facture|Fecha\s*de\s*factura|Data\s*di\s*fatturazione|Data\s*(?:fattura|documento)?)[\s:–-]*([^\n]{6,30})",
-            testo_visuale,
-            re.IGNORECASE,
-        )
-        if m_dt_lbl:
-            data_doc = parse_data_universale(m_dt_lbl.group(1), prefer_us=prefer_us)
-    if not data_doc:
-        data_doc = parse_data_universale(testo_visuale, prefer_us=prefer_us) or datetime.today().strftime("%Y-%m-%d")
-
-    data_scad = data_doc
-    scad_cell = _cerca_valore_in_celle(
-        celle_visive,
-        r"^(?:Ech[ée]ance|Due\s*Date|Scadenza(?:\s*Pagamento)?)$",
-        r"(.{6,25})",
-    )
-    if scad_cell:
-        scad_p = parse_data_universale(scad_cell, prefer_us=prefer_us)
-        if scad_p:
-            data_scad = scad_p
-    else:
-        m_scad_lbl = re.search(
-            r"(?:Due\s*Date|Payment\s*Due|Ech[ée]ance|F[äa]lligkeitsdatum|Date\s*d'[ée]ch[ée]ance|Fecha\s*de\s*vencimiento|Data\s*scadenza(?:\s*pagamento)?|Scadenza)[\s:–-]*([^\n]{6,30})",
-            testo_visuale,
-            re.IGNORECASE,
-        )
-        if m_scad_lbl:
-            scad_parsed = parse_data_universale(m_scad_lbl.group(1), prefer_us=prefer_us)
-            if scad_parsed:
-                data_scad = scad_parsed
-
-    imponibile, imposta, aliquota, totale, ritenuta, acconto, valuta = _estrai_importi_multilingua(
-        testo_visuale, celle_visive=celle_visive
-    )
-    if imponibile == 0.0 and totale > 0.0 and imposta == 0.0:
-        imponibile = totale
-
-    if aliquota is None:
-        if ced_paese != "IT" and imposta == 0.0:
-            aliquota = 0.0
-        elif imponibile > 0 and imposta > 0:
-            aliquota = round((imposta / imponibile) * 100.0, 2)
-        else:
-            aliquota = 22.0 if ced_paese == "IT" else 0.0
-
-    tipo_doc = "TD01"
-    if re.search(r"\b(credit\s*note|nota\s*di\s*credito|avoir|gutschrift|abono)\b", testo_visuale, re.IGNORECASE):
-        tipo_doc = "TD04"
-
-    iban_doc = estrai_iban_universale(testo_visuale)
-    natura_val = ""
-    if ced_paese != "IT" and aliquota == 0.0:
-        natura_val = "N3.2" if ced_paese in EU_COUNTRIES else "N2.2"
-
-    metodo_pag = "MP05"
-    if re.search(r"(?:prelievo|sepa|addebito\s*sepa)", testo_visuale, re.IGNORECASE):
-        metodo_pag = "MP19"
-
-    return {
-        "tipo_documento": tipo_doc,
-        "numero_documento": num_doc,
-        "data_documento": data_doc,
-        "cedente_denominazione": ced_nome,
-        "cedente_paese": ced_paese,
-        "cedente_piva": ced_piva,
-        "cedente_cf": ced_piva,
-        "cedente_indirizzo": ced_via,
-        "cedente_cap": ced_cap,
-        "cedente_comune": ced_com,
-        "cedente_provincia": ced_prov,
-        "cessionario_denominazione": cess_nome,
-        "cessionario_paese": cess_paese,
-        "cessionario_piva": cess_piva,
-        "cessionario_cf": cess_piva,
-        "cessionario_indirizzo": cess_via,
-        "cessionario_cap": cess_cap,
-        "cessionario_comune": cess_com,
-        "cessionario_provincia": cess_prov,
-        "imponibile": imponibile,
-        "aliquota_prevalente": aliquota,
-        "imposta": imposta,
-        "ritenuta": ritenuta,
-        "acconto": acconto,
-        "totale_documento": totale,
-        "natura": natura_val,
-        "iban": iban_doc,
-        "data_scadenza": data_scad,
-        "modalita_pagamento": metodo_pag,
-        "valuta": valuta,
-    }
-
-
 def _rileva_mime_type(file_bytes: bytes, filename: str) -> str:
     if file_bytes[:4] == b"%PDF":
         return "application/pdf"
@@ -1538,6 +1136,7 @@ def _estrai_testo_e_blocchi(file_bytes: bytes, mime_type: str):
                     ocr_pages.append(txt_ocr)
 
             if ocr_pages:
+                pagine_testo = ocr_pages
                 testo_unito = "\n".join(ocr_pages).strip()
                 testo_visuale = testo_unito
                 blocchi_spaziali = [b.strip() for b in testo_unito.split("\n\n") if b.strip()]
