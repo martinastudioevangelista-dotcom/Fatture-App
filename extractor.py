@@ -1,8 +1,8 @@
 # === INIZIO FILE extractor.py ===
 """
-extractor.py - VERSIONE VISION AI PROMPT FERRATO (INDIRIZZI E SOGGETTI PERFETTI)
-- Prompt strutturato per forzare Gemini a estrarre SEMPRE separatamente: Nome, Via, CAP, Comune e Paese.
-- Zero confusione tra fornitore e cliente.
+extractor.py - VERSIONE STABILE CERTIFICATA COMPLETA (INCLUSA FUNZIONE MIME TYPE)
+- ESTRAZIONE FORNITORE / CLIENTE BLINDATA E SEPARATA.
+- Zero IVA inventata su fatture estere e reverse charge.
 - Preserva al 100% tutti i 4 parser italiani, la quadratura 2D e le regole AdE/ECONS/CONSPAY.
 """
 
@@ -569,7 +569,6 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
     c_com = str(dati.get("cessionario_comune") or dati.get("cliente_comune") or "").strip()
     c_prov = str(dati.get("cessionario_provincia") or dati.get("cliente_provincia") or "").strip()
 
-    # Prevenzione scambio fornitore/cliente o nomi vuoti
     if not fn or fn.lower() == "none":
         fn = "FORNITORE"
     if not cn or cn.lower() == "none":
@@ -650,14 +649,11 @@ def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
         "cedente_provincia": f_prov,
         "fornitore_provincia": f_prov,
         "cessionario_denominazione": cn,
-        "cliente_nome": cn,
-        "cliente": cn,
+        "cessionario_paese": c_paese,
         "cessionario_piva": cp,
         "cliente_piva": cp,
-        "cessionario_cf": dati.get("cessionario_cf") or cp,
-        "cliente_cf": dati.get("cliente_cf") or cp,
-        "cessionario_paese": c_paese,
-        "cliente_nazione": c_paese,
+        "cessionario_cf": cp,
+        "cliente_cf": cp,
         "cessionario_indirizzo": c_via,
         "cliente_indirizzo": c_via,
         "cessionario_cap": c_cap,
