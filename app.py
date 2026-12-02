@@ -204,38 +204,30 @@ def archivia_singolo_item(item):
         pdf_bytes=pdf_b,
     )
 
+# Aggiungi questa variabile globale in cima a app.py
+_PROGRESSIVI_SESSIONE = {} 
+
 def _elabora_singolo_job(job, api_key_val, cod_dest_val):
     idx, fid, orig_name, file_bytes = job
-    nome_f = orig_name.lower()
-    if nome_f.endswith(".xml") or nome_f.endswith(".p7m"):
-        dati, motore, testo_raw, err_ai = leggi_xml_fattura(file_bytes, orig_name)
-    else:
-        dati, motore, testo_raw, err_ai = estrai_dati_fattura(file_bytes, orig_name, api_key=api_key_val)
+    # ... (parte precedente del codice uguale: estrazione dati) ...
+    dati, motore, testo_raw, err_ai = estrai_dati_fattura(file_bytes, orig_name, api_key=api_key_val)
+    
+    # LOGICA PROGRESSIVO: 
+    # 1. Recupera PIVA fornitore
+    piva_f = re.sub(r"[^A-Za-z0-9]", "", str(dati.get("cedente_piva", "00000000000")))
+    
+    # 2. Trova ultimo usato su disco
+    ultimo_disco = trova_ultimo_progressivo_fornitore(dest_archivio, piva_f)
+    
+    # 3. Aggiorna in sessione per evitare doppioni nella stessa sessione
+    with _CACHE_LOCK:
+        if piva_f not in _PROGRESSIVI_SESSIONE:
+            _PROGRESSIVI_SESSIONE[piva_f] = ultimo_disco
+        _PROGRESSIVI_SESSIONE[piva_f] += 1
+        nuovo_prog = _PROGRESSIVI_SESSIONE[piva_f]
 
-    xml_str_init, nome_xml_init, payload_init = genera_payload_e_xml(dati, cod_dest_val, prog_idx=idx)
-    ok_init, errs_init = valida_quadratura_fiscale(
-        payload_init["riepilogo_iva"], payload_init["totale_documento"], ritenuta=payload_init["ritenuta"]
-    )
-    ced_piva_i = str(dati.get("cedente_piva") or "")
-    ced_paese_i = str(dati.get("cedente_paese") or "IT")
-    if ced_piva_i and not valida_partita_iva(ced_piva_i, ced_paese_i):
-        errs_init.append(f"P.IVA Fornitore '{ced_piva_i}' ({ced_paese_i}) da verificare.")
-
-    return fid, {
-        "idx": idx,
-        "fid": fid,
-        "orig_filename": orig_name,
-        "orig_bytes": file_bytes,
-        "invoice_data": dati,
-        "motore_usato": motore,
-        "testo_grezzo": testo_raw,
-        "errore_ai": err_ai,
-        "xml_content": xml_str_init,
-        "xml_filename": nome_xml_init,
-        "validation_report": (ok_init and len(errs_init) == 0, errs_init),
-        "xml_aggiornato": False,
-    }
-
+    xml_str_init, nome_xml_init, payload_init = genera_payload_e_xml(dati, cod_dest_val, prog_idx=nuovo_prog)
+    
 def render_scheda_fattura(item):
     fid = item["fid"]
     idx = item["idx"]
