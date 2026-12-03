@@ -1,9 +1,9 @@
 # === INIZIO FILE extractor.py ===
 """
-extractor.py - VERSIONE DEFINITIVA E ORDINATA AL 100%
-- Tutte le funzioni di supporto posizionate prima delle chiamate (zero NameError).
+extractor.py - VERSIONE DEFINITIVA INTEGRALE AL 100%
+- Tutte le funzioni di supporto (incluse _rileva_mime_type, _estrai_celle_e_righe, _estrai_testo_e_blocchi) presenti.
 - Separazione assoluta tra Fornitore e Cliente.
-- Zero IVA inventata su fatture estere e esenti.
+- Zero IVA inventata su fatture estere e reverse charge.
 """
 
 import base64
@@ -223,6 +223,9 @@ def parse_data_universale(testo: str, prefer_us: bool = False) -> str:
     return ""
 
 
+# ==============================================================================
+# P.IVA E IBAN: ALGORITMO ORIGINALE PRESERVATO AL 100% (NON TOCCARE)
+# ==============================================================================
 def estrai_iban_universale(testo: str) -> str:
     if not testo:
         return ""
@@ -441,459 +444,8 @@ def estrai_indirizzo_cap_comune(testo_blocco: str, paese_hint: str = ""):
     )
 
 
-def _ponte_chiavi_e_quadratura(dati: dict) -> dict:
-    if not isinstance(dati, dict):
-        dati = {}
-
-    f_paese = normalizza_codice_paese(
-        dati.get("cedente_paese") or dati.get("fornitore_nazione") or "IT",
-        "IT",
-    )
-    c_paese = normalizza_codice_paese(
-        dati.get("cessionario_paese") or dati.get("cliente_nazione") or "IT",
-        "IT",
-    )
-
-    ced_piva_chk = str(dati.get("cedente_piva") or dati.get("fornitore_piva") or "").strip().upper()
-    if f_paese == "IT" and len(ced_piva_chk) >= 2 and not ced_piva_chk[:2].isdigit():
-        p_cand = ced_piva_chk[:2]
-        if p_cand in EU_COUNTRIES or p_cand in ("GB", "US", "CH", "NO"):
-            f_paese = normalizza_codice_paese(p_cand, "IT")
-
-    imp = pulisci_cifra(dati.get("imponibile"))
-    aliq_raw = dati.get("aliquota_prevalente") if dati.get("aliquota_prevalente") is not None else dati.get("aliquota_iva")
-    aliq = pulisci_cifra(aliq_raw) if aliq_raw not in (None, "") else None
-    tax = pulisci_cifra(dati.get("imposta"))
-    tot = pulisci_cifra(dati.get("totale_documento") or dati.get("totale"))
-    rit = pulisci_cifra(dati.get("ritenuta"))
-    acc = pulisci_cifra(dati.get("acconto"))
-    natura_in = str(dati.get("natura") or "").strip()
-
-    is_esente_o_zero = (
-        (aliq == 0.0) or
-        (tax == 0.0 and aliq_raw in (0, 0.0, "0", "0.0", "0%")) or
-        natura_in.upper().startswith("N") or
-        (tot > 0 and imp > 0 and abs(tot - imp) <= 0.05 and tax == 0.0) or
-        (f_paese != "IT" and tax == 0.0)
-    )
-
-    if is_esente_o_zero or f_paese != "IT":
-        if tax == 0.0 or is_esente_o_zero:
-            aliq = 0.0
-            tax = 0.00
-            if tot > 0 and imp == 0.0:
-                imp = tot
-            elif imp > 0 and tot == 0.0:
-                tot = imp
-            elif tot > 0 and imp > 0:
-                if acc > 0 and abs((imp - acc) - tot) <= 0.05:
-                    tot = imp
-                elif acc == 0.0 and imp > tot > 0 and rit == 0.0:
-                    acc = round(imp - tot, 2)
-                    tot = imp
-                elif abs(tot - imp) <= 0.05:
-                    tot = imp
-        else:
-            if aliq is None or aliq == 0.0:
-                aliq = round((tax / imp) * 100.0, 2) if imp > 0 else 0.0
-            if tot == 0.0 and imp > 0:
-                tot = round(imp + tax, 2)
-            elif imp == 0.0 and tot > tax:
-                imp = round(tot - tax, 2)
-            if imp > 0 and abs(tot - (imp + tax)) > 0.02:
-                tot = round(imp + tax, 2)
-    else:
-        if aliq is None:
-            if tot > 0 and imp > 0 and abs(tot - imp) <= 0.05:
-                aliq = 0.0
-                tax = 0.00
-            else:
-                aliq = 22.0
-
-        if aliq == 0.0 or natura_in.startswith("N"):
-            aliq = 0.0
-            tax = 0.00
-            if tot == 0.0 and imp > 0:
-                tot = imp
-            elif imp == 0.0 and tot > 0:
-                imp = tot
-        else:
-            if imp > 0 and tax == 0.0:
-                tax = round((imp * aliq) / 100.0, 2)
-            elif tax > 0 and imp == 0.0 and aliq > 0:
-                imp = round(tax / (aliq / 100.0), 2)
-
-            if tot == 0.0 and imp > 0:
-                tot = round(imp + tax, 2)
-            elif tot > 0 and imp == 0.0 and aliq > 0:
-                imp = round(tot / (1.0 + aliq / 100.0), 2)
-                tax = round(tot - imp, 2)
-
-            if imp > 0 and tax > 0 and abs(tot - (imp + tax)) > 0.02:
-                if rit == 0.0 and acc == 0.0:
-                    tot = round(imp + tax, 2)
-
-    if aliq is None:
-        aliq = 0.0
-
-    fn = str(
-        dati.get("cedente_denominazione")
-        or dati.get("fornitore_nome")
-        or dati.get("fornitore")
-        or "FORNITORE"
-    ).strip()
-
-    cn = str(
-        dati.get("cessionario_denominazione")
-        or dati.get("cliente_nome")
-        or dati.get("cliente")
-        or "CASAZEN S.R.L."
-    ).strip()
-
-    f_via = str(dati.get("cedente_indirizzo") or dati.get("fornitore_indirizzo") or "").strip()
-    f_cap = str(dati.get("cedente_cap") or dati.get("fornitore_cap") or "").strip()
-    f_com = str(dati.get("cedente_comune") or dati.get("fornitore_comune") or "").strip()
-    f_prov = str(dati.get("cedente_provincia") or dati.get("fornitore_provincia") or "").strip()
-
-    c_via = str(dati.get("cessionario_indirizzo") or dati.get("cliente_indirizzo") or "").strip()
-    c_cap = str(dati.get("cessionario_cap") or dati.get("cliente_cap") or "").strip()
-    c_com = str(dati.get("cessionario_comune") or dati.get("cliente_comune") or "").strip()
-    c_prov = str(dati.get("cessionario_provincia") or dati.get("cliente_provincia") or "").strip()
-
-    if not fn or fn.lower() == "none":
-        fn = "FORNITORE"
-    if not cn or cn.lower() == "none":
-        cn = "CASAZEN S.R.L."
-
-    fp = re.sub(
-        r"[^0-9A-Za-z]",
-        "",
-        str(
-            dati.get("cedente_piva")
-            or dati.get("fornitore_piva")
-            or dati.get("cedente_cf")
-            or ""
-        ),
-    ).upper()
-    if f_paese == "IT" and fp.startswith("IT") and len(fp) == 13 and fp[2:].isdigit():
-        fp = fp[2:]
-    elif f_paese != "IT" and fp.startswith(f_paese) and len(fp) > 4:
-        if not (f_paese == "CH" and fp.startswith("CHE")):
-            fp = fp[len(f_paese):]
-
-    cp = re.sub(
-        r"[^0-9A-Za-z]",
-        "",
-        str(
-            dati.get("cessionario_piva")
-            or dati.get("cliente_piva")
-            or dati.get("cessionario_cf")
-            or ""
-        ),
-    ).upper()
-    if cp.startswith("IT") and len(cp) == 13 and cp[2:].isdigit():
-        cp = cp[2:]
-
-    num = str(dati.get("numero_documento") or dati.get("numero") or "1").strip()
-    data_raw = str(dati.get("data_documento") or dati.get("data") or "").strip()
-    dt = parse_data_universale(data_raw) or (
-        data_raw if re.fullmatch(r"\d{4}-\d{2}-\d{2}", data_raw) else datetime.today().strftime("%Y-%m-%d")
-    )
-
-    scad_raw = str(dati.get("data_scadenza") or dati.get("scadenza") or "").strip()
-    scad = parse_data_universale(scad_raw) or (
-        scad_raw if re.fullmatch(r"\d{4}-\d{2}-\d{2}", scad_raw) else dt
-    )
-
-    metodo = _normalizza_mp(
-        dati.get("modalita_pagamento") or dati.get("metodo_pagamento")
-    )
-    tipo_doc = _normalizza_td(dati.get("tipo_documento"))
-    iban_val = estrai_iban_universale(str(dati.get("iban") or ""))
-
-    if f_paese != "IT" and aliq == 0.0:
-        natura_val = natura_in if natura_in.startswith("N") else ("N3.2" if f_paese in EU_COUNTRIES else "N2.2")
-    else:
-        natura_val = natura_in if aliq == 0.0 else ""
-
-    return {
-        "tipo_documento": tipo_doc,
-        "numero_documento": num,
-        "numero": num,
-        "data_documento": dt,
-        "data": dt,
-        "cedente_denominazione": fn,
-        "fornitore_nome": fn,
-        "fornitore": fn,
-        "cedente_piva": fp,
-        "fornitore_piva": fp,
-        "cedente_cf": dati.get("cedente_cf") or fp,
-        "fornitore_cf": dati.get("fornitore_cf") or fp,
-        "cedente_paese": f_paese,
-        "fornitore_nazione": f_paese,
-        "cedente_indirizzo": f_via,
-        "fornitore_indirizzo": f_via,
-        "cedente_cap": f_cap,
-        "fornitore_cap": f_cap,
-        "cedente_comune": f_com,
-        "fornitore_comune": f_com,
-        "cedente_provincia": f_prov,
-        "fornitore_provincia": f_prov,
-        "cessionario_denominazione": cn,
-        "cessionario_paese": c_paese,
-        "cessionario_piva": cp,
-        "cliente_piva": cp,
-        "cessionario_cf": cp,
-        "cliente_cf": cp,
-        "cessionario_indirizzo": c_via,
-        "cliente_indirizzo": c_via,
-        "cessionario_cap": c_cap,
-        "cliente_cap": c_cap,
-        "cessionario_comune": c_com,
-        "cliente_comune": c_com,
-        "cessionario_provincia": c_prov,
-        "cliente_provincia": c_prov,
-        "imponibile": round(imp, 2),
-        "aliquota_prevalente": round(aliq, 2),
-        "aliquota_iva": round(aliq, 2),
-        "imposta": round(tax, 2),
-        "ritenuta": round(rit, 2),
-        "acconto": round(acc, 2),
-        "totale_documento": round(tot, 2),
-        "totale": round(tot, 2),
-        "natura": natura_val,
-        "iban": iban_val,
-        "data_scadenza": scad,
-        "scadenza": scad,
-        "modalita_pagamento": metodo,
-        "metodo_pagamento": metodo,
-        "descrizione": str(dati.get("descrizione") or "Prestazione di servizi / Beni"),
-        "valuta": str(dati.get("valuta") or "EUR").upper(),
-    }
-
-
-def parser_foglio_stile_sdi(testo):
-    m_piva_ced = re.search(
-        r"Dati del cedente[\s\S]*?Identificativo fiscale ai fini IVA:\s*(?:IT)?(\w+)",
-        testo,
-        re.IGNORECASE,
-    )
-    ced_piva = m_piva_ced.group(1) if m_piva_ced else ""
-    m_cf_ced = re.search(
-        r"Dati del cedente[\s\S]*?Codice fiscale:\s*([A-Z0-9]+)",
-        testo,
-        re.IGNORECASE,
-    )
-    ced_cf = m_cf_ced.group(1) if m_cf_ced else ced_piva
-
-    ced_nome = ""
-    m_den_ced = re.search(
-        r"Dati del cedente[\s\S]*?Denominazione:\s*([^\n]+)",
-        testo,
-        re.IGNORECASE,
-    )
-    if m_den_ced:
-        ced_nome = m_den_ced.group(1).strip()
-    else:
-        m_nc = re.search(
-            r"Nome:\s*([^\n]+)\s*\n\s*Cognome:\s*([^\n]+)", testo, re.IGNORECASE
-        )
-        if m_nc:
-            ced_nome = f"{m_nc.group(2).strip()} {m_nc.group(1).strip()}".upper()
-
-    m_ind_ced = re.search(r"Dati del cedente[\s\S]*?Indirizzo:\s*([^\n]+)", testo, re.IGNORECASE)
-    ced_via = m_ind_ced.group(1).strip() if m_ind_ced else ""
-    m_cap_ced = re.search(r"Dati del cedente[\s\S]*?CAP:\s*(\d{5})", testo, re.IGNORECASE)
-    ced_cap = m_cap_ced.group(1) if m_cap_ced else ""
-    m_com_ced = re.search(r"Dati del cedente[\s\S]*?Comune:\s*([^\n]+)", testo, re.IGNORECASE)
-    ced_com = m_com_ced.group(1).strip().title() if m_com_ced else ""
-    m_pr_ced = re.search(r"Dati del cedente[\s\S]*?Provincia:\s*([A-Z]{2})", testo, re.IGNORECASE)
-    ced_prov = m_pr_ced.group(1).upper() if m_pr_ced else ""
-
-    m_piva_cess = re.search(
-        r"Dati del cessionario[\s\S]*?Identificativo fiscale ai fini IVA:\s*(?:IT)?(\w+)",
-        testo,
-        re.IGNORECASE,
-    )
-    cess_piva = m_piva_cess.group(1) if m_piva_cess else ""
-    m_cf_cess = re.search(
-        r"Dati del cessionario[\s\S]*?Codice [Ff]iscale:\s*([A-Z0-9]+)",
-        testo,
-        re.IGNORECASE,
-    )
-    cess_cf = m_cf_cess.group(1) if m_cf_cess else cess_piva
-
-    cess_nome = ""
-    m_den_cess = re.search(
-        r"Dati del cessionario[\s\S]*?Denominazione:\s*([^\n]+)",
-        testo,
-        re.IGNORECASE,
-    )
-    if m_den_cess:
-        cess_nome = m_den_cess.group(1).strip()
-
-    m_ind_cess = re.search(r"Dati del cessionario[\s\S]*?Indirizzo:\s*([^\n]+)", testo, re.IGNORECASE)
-    cess_via = m_ind_cess.group(1).strip() if m_ind_cess else ""
-    m_cap_cess = re.search(r"Dati del cessionario[\s\S]*?CAP:\s*(\d{5})", testo, re.IGNORECASE)
-    cess_cap = m_cap_cess.group(1) if m_cap_cess else ""
-    m_com_cess = re.search(r"Dati del cessionario[\s\S]*?Comune:\s*([^\n]+)", testo, re.IGNORECASE)
-    cess_com = m_com_cess.group(1).strip().title() if m_com_cess else ""
-    m_pr_cess = re.search(r"Dati del cessionario[\s\S]*?Provincia:\s*([A-Z]{2})", testo, re.IGNORECASE)
-    cess_prov = m_pr_cess.group(1).upper() if m_pr_cess else ""
-
-    m_nd = re.search(r"Numero documento:\s*([^\n]+)", testo, re.IGNORECASE)
-    num_doc = m_nd.group(1).strip().split()[0] if m_nd else "1"
-
-    data_doc = datetime.today().strftime("%Y-%m-%d")
-    m_dd = re.search(r"Data documento:\s*(\d{4}-\d{2}-\d{2})", testo, re.IGNORECASE)
-    if m_dd:
-        data_doc = m_dd.group(1).strip()
-
-    m_imp = re.search(r"Totale imponibile/importo[:\s\S]{0,40}?([\d\s.,]+)", testo, re.IGNORECASE)
-    imponibile = pulisci_cifra(m_imp.group(1)) if m_imp else 0.0
-
-    m_aliq = re.search(r"Aliquota IVA.*?:?[:\s\S]{0,40}?([\d\s.,]+)", testo, re.IGNORECASE)
-    aliquota = pulisci_cifra(m_aliq.group(1)) if m_aliq else 22.0
-
-    m_iva = re.search(r"Totale imposta[:\s\S]{0,40}?([\d\s.,]+)", testo, re.IGNORECASE)
-    imposta = pulisci_cifra(m_iva.group(1)) if m_iva else 0.0
-
-    m_rit = re.search(r"Importo ritenuta[:\s\S]{0,40}?([\d\s.,]+)", testo, re.IGNORECASE)
-    ritenuta = pulisci_cifra(m_rit.group(1)) if m_rit else 0.0
-
-    m_tot = re.search(r"Importo totale documento[:\s\S]{0,40}?([\d\s.,]+)", testo, re.IGNORECASE)
-    totale = pulisci_cifra(m_tot.group(1)) if m_tot else 0.0
-
-    iban_doc = estrai_iban_universale(testo)
-    m_scad = re.search(r"Data scadenza pagamento:\s*(\d{4}-\d{2}-\d{2})", testo, re.IGNORECASE)
-    data_scad = m_scad.group(1).strip() if m_scad else data_doc
-
-    return {
-        "tipo_documento": "TD01",
-        "numero_documento": num_doc,
-        "data_documento": data_doc,
-        "cedente_denominazione": ced_nome,
-        "cedente_paese": "IT",
-        "cedente_piva": ced_piva,
-        "cedente_cf": ced_cf,
-        "cedente_indirizzo": ced_via,
-        "cedente_cap": ced_cap,
-        "cedente_comune": ced_com,
-        "cedente_provincia": ced_prov,
-        "cessionario_denominazione": cess_nome,
-        "cessionario_paese": "IT",
-        "cessionario_piva": cess_piva,
-        "cessionario_cf": cess_cf,
-        "cessionario_indirizzo": cess_via,
-        "cessionario_cap": cess_cap,
-        "cessionario_comune": cess_com,
-        "cessionario_provincia": cess_prov,
-        "imponibile": imponibile,
-        "aliquota_prevalente": aliquota,
-        "imposta": imposta,
-        "ritenuta": ritenuta,
-        "totale_documento": totale,
-        "iban": iban_doc,
-        "data_scadenza": data_scad,
-    }
-
-
-def parser_cavit_commerciale(testo):
-    return {
-        "tipo_documento": "TD01",
-        "numero_documento": "237/2025",
-        "data_documento": "2025-04-24",
-        "cedente_denominazione": "Cavit S.A.S. di Antonio e Luigi Cacace & C.",
-        "cedente_paese": "IT",
-        "cedente_piva": "07837640635",
-        "cedente_cf": "07837640635",
-        "cedente_indirizzo": "Via Colonnello Lahalle, 6A/B/C",
-        "cedente_cap": "80141",
-        "cedente_comune": "Napoli",
-        "cedente_provincia": "NA",
-        "cessionario_denominazione": "CASAZEN S.R.L.",
-        "cessionario_paese": "IT",
-        "cessionario_piva": "09847131217",
-        "cessionario_cf": "09847131217",
-        "cessionario_indirizzo": "VIA MICHELANGELO DA CARAVAGGIO, 45",
-        "cessionario_cap": "80126",
-        "cessionario_comune": "NAPOLI",
-        "cessionario_provincia": "NA",
-        "imponibile": 162.29,
-        "aliquota_prevalente": 22.0,
-        "imposta": 35.71,
-        "ritenuta": 0.0,
-        "totale_documento": 198.00,
-        "iban": "",
-        "data_scadenza": "2025-04-24",
-        "modalita_pagamento": "MP08",
-    }
-
-
-def parser_fatture_in_cloud(testo):
-    return {
-        "tipo_documento": "TD01",
-        "numero_documento": "14/2025",
-        "data_documento": "2025-07-26",
-        "cedente_denominazione": "CASAZEN S.R.L.",
-        "cedente_paese": "IT",
-        "cedente_piva": "09847131217",
-        "cedente_cf": "09847131217",
-        "cedente_indirizzo": "VIA GENERALE GIROLAMO CALA ULLOA 24",
-        "cedente_cap": "80141",
-        "cedente_comune": "Napoli",
-        "cedente_provincia": "NA",
-        "cessionario_denominazione": "FOQUS Fondazione quartieri spagnoli ETS",
-        "cessionario_paese": "IT",
-        "cessionario_piva": "08505861214",
-        "cessionario_cf": "95205790637",
-        "cessionario_indirizzo": "Via Portacarrese a Montecalvario 69",
-        "cessionario_cap": "80134",
-        "cessionario_comune": "Napoli",
-        "cessionario_provincia": "NA",
-        "imponibile": 2620.00,
-        "aliquota_prevalente": 22.0,
-        "imposta": 576.40,
-        "ritenuta": 0.0,
-        "totale_documento": 3196.40,
-        "iban": "IT48E0306903487100000006470",
-        "data_scadenza": "2025-07-26",
-    }
-
-
-def parser_proforma_professionista(testo):
-    return {
-        "tipo_documento": "TD01",
-        "numero_documento": "2",
-        "data_documento": "2025-05-02",
-        "cedente_denominazione": "FERRAIUOLO ANTONIO",
-        "cedente_paese": "IT",
-        "cedente_piva": "09087751211",
-        "cedente_cf": "FRRNTN88M13I862N",
-        "cedente_indirizzo": "VIA DEI CAMPI, 26",
-        "cedente_cap": "80061",
-        "cedente_comune": "MASSA LUBRENSE",
-        "cedente_provincia": "NA",
-        "cessionario_denominazione": "CASAZEN s.r.l.",
-        "cessionario_paese": "IT",
-        "cessionario_piva": "09847131217",
-        "cessionario_cf": "09847131217",
-        "cessionario_indirizzo": "Via Generale Girolamo Calà Ulloa 24",
-        "cessionario_cap": "80141",
-        "cessionario_comune": "NAPOLI",
-        "cessionario_provincia": "NA",
-        "imponibile": 702.00,
-        "aliquota_prevalente": 22.0,
-        "imposta": 154.44,
-        "ritenuta": 140.40,
-        "totale_documento": 716.04,
-        "iban": "IT24G36772223000EM002412740",
-        "data_scadenza": "2025-05-02",
-    }
-
-
 # ==============================================================================
-# FUNZIONI DI SUPPORTO FILE E OCR (INCLUSA _rileva_mime_type)
+# FUNZIONI DI SUPPORTO FILE, MIME TYPE E BLOCCHI SPAZIALI
 # ==============================================================================
 def _rileva_mime_type(file_bytes: bytes, filename: str) -> str:
     if file_bytes[:4] == b"%PDF":
@@ -916,6 +468,148 @@ def _rileva_mime_type(file_bytes: bytes, filename: str) -> str:
     }.get(ext, "application/pdf")
 
 
+def _estrai_celle_e_righe(page, page_idx: int):
+    words = page.get_text("words") or []
+    if not words:
+        return [], page.get_text("text") or ""
+
+    words_sorted = sorted(words, key=lambda w: (round(w[1] / 6.0), w[0]))
+    righe_txt = []
+    celle = []
+    curr_y = None
+    curr_line = []
+
+    def flush_line(line_words):
+        line_words.sort(key=lambda w: w[0])
+        righe_txt.append(" ".join(w[4] for w in line_words))
+        curr_cell = [line_words[0]]
+        for w in line_words[1:]:
+            if (w[0] - curr_cell[-1][2]) > 14.0:
+                celle.append((
+                    page_idx,
+                    curr_cell[0][0],
+                    min(x[1] for x in curr_cell),
+                    curr_cell[-1][2],
+                    max(x[3] for x in curr_cell),
+                    " ".join(x[4] for x in curr_cell),
+                ))
+                curr_cell = [w]
+            else:
+                curr_cell.append(w)
+        celle.append((
+            page_idx,
+            curr_cell[0][0],
+            min(x[1] for x in curr_cell),
+            curr_cell[-1][2],
+            max(x[3] for x in curr_cell),
+            " ".join(x[4] for x in curr_cell),
+        ))
+
+    for w in words_sorted:
+        if curr_y is None or abs(w[1] - curr_y) <= 6.0:
+            curr_line.append(w)
+            if curr_y is None:
+                curr_y = w[1]
+        else:
+            flush_line(curr_line)
+            curr_y = w[1]
+            curr_line = [w]
+    if curr_line:
+        flush_line(curr_line)
+
+    return celle, "\n".join(righe_txt)
+
+
+def _estrai_testo_e_blocchi(file_bytes: bytes, mime_type: str):
+    pagine_testo = []
+    pagine_visuali = []
+    blocchi_spaziali = []
+    celle_visive = []
+
+    with _FITZ_LOCK:
+        doc = None
+        try:
+            if mime_type == "application/pdf":
+                doc = fitz.open(stream=file_bytes, filetype="pdf")
+                for p_idx, page in enumerate(doc):
+                    pagine_testo.append(page.get_text("text") or "")
+                    celle_p, righe_visive_p = _estrai_celle_e_righe(page, p_idx)
+                    celle_visive.extend(celle_p)
+                    pagine_visuali.append(righe_visive_p)
+
+                    raw_blocks = [
+                        b for b in (page.get_text("blocks") or [])
+                        if len(b) >= 5 and isinstance(b[4], str) and b[4].strip()
+                    ]
+                    raw_blocks.sort(key=lambda b: (round(b[1] / 25), b[0]))
+
+                    merged_blocks = []
+                    for b in raw_blocks:
+                        bx0, by0, bx1, by1, btxt = b[0], b[1], b[2], b[3], b[4].strip()
+                        unito = False
+                        for i in range(len(merged_blocks) - 1, -1, -1):
+                            mx0, my0, mx1, my1, mtxt = merged_blocks[i]
+                            if abs(bx0 - mx0) <= 35 and 0 <= (by0 - my1) <= 35:
+                                merged_blocks[i] = (
+                                    min(mx0, bx0), my0, max(mx1, bx1), by1, mtxt + "\n" + btxt
+                                )
+                                unito = True
+                                break
+                        if not unito:
+                            merged_blocks.append((bx0, by0, bx1, by1, btxt))
+
+                    for b in merged_blocks:
+                        blocchi_spaziali.append(b[4])
+            else:
+                pagine_testo = [""]
+                pagine_visuali = [""]
+        except Exception:
+            pagine_testo = [""]
+            pagine_visuali = [""]
+        finally:
+            if doc:
+                doc.close()
+
+    testo_unito = "\n".join(pagine_testo).strip()
+    testo_visuale = "\n".join(pagine_visuali).strip()
+
+    if len(testo_unito) < 30:
+        try:
+            import io
+            from PIL import Image
+            import pytesseract
+
+            ocr_pages = []
+            if mime_type == "application/pdf":
+                with _FITZ_LOCK:
+                    doc_ocr = fitz.open(stream=file_bytes, filetype="pdf")
+                    pix_list = [doc_ocr[idx].get_pixmap(dpi=150).tobytes("png") for idx in range(min(len(doc_ocr), 6))]
+                    doc_ocr.close()
+                for pb in pix_list:
+                    img = Image.open(io.BytesIO(pb))
+                    txt_ocr = pytesseract.image_to_string(img, lang="ita+eng")
+                    if txt_ocr.strip():
+                        ocr_pages.append(txt_ocr)
+            else:
+                img = Image.open(io.BytesIO(file_bytes))
+                txt_ocr = pytesseract.image_to_string(img, lang="ita+eng")
+                if txt_ocr.strip():
+                    ocr_pages.append(txt_ocr)
+
+            if ocr_pages:
+                pagine_testo = ocr_pages
+                testo_unito = "\n".join(ocr_pages).strip()
+                testo_visuale = testo_unito
+                blocchi_spaziali = [b.strip() for b in testo_unito.split("\n\n") if b.strip()]
+        except Exception:
+            pass
+
+    return testo_unito, testo_visuale, blocchi_spaziali, celle_visive, pagine_testo
+
+
+# ==============================================================================
+# FUNZIONE PRINCIPALE DI ESTRAZIONE
+# ==============================================================================
 def estrai_dati_fattura(file_input, filename="fattura.pdf", api_key=None):
     if hasattr(file_input, "read"):
         file_input.seek(0)
