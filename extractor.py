@@ -1,7 +1,3 @@
-extractor.py
-
-
-
 # === INIZIO FILE extractor.py ===
 """
 extractor.py - VERSIONE UNIVERSALE ITALIA + ESTERO (AUTO-DISCOVERY GEMINI + ACCONTI + CELLE 2D)
