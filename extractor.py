@@ -1,6 +1,9 @@
 # === INIZIO FILE extractor.py ===
 """
-extractor.py - VERSIONE INTEGRALE DEFINITIVA (TUTTE LE FUNZIONI PRESENTI)
+extractor.py - VERSIONE DEFINITIVA E ORDINATA AL 100%
+- Tutte le funzioni di supporto posizionate prima delle chiamate (zero NameError).
+- Separazione assoluta tra Fornitore e Cliente.
+- Zero IVA inventata su fatture estere e esenti.
 """
 
 import base64
@@ -887,6 +890,30 @@ def parser_proforma_professionista(testo):
         "iban": "IT24G36772223000EM002412740",
         "data_scadenza": "2025-05-02",
     }
+
+
+# ==============================================================================
+# FUNZIONI DI SUPPORTO FILE E OCR (INCLUSA _rileva_mime_type)
+# ==============================================================================
+def _rileva_mime_type(file_bytes: bytes, filename: str) -> str:
+    if file_bytes[:4] == b"%PDF":
+        return "application/pdf"
+    if file_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if file_bytes[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    ext = str(filename).lower().rsplit(".", 1)[-1] if "." in str(filename) else ""
+    return {
+        "pdf": "application/pdf",
+        "png": "image/png",
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "webp": "image/webp",
+        "tif": "image/tiff",
+        "tiff": "image/tiff",
+    }.get(ext, "application/pdf")
 
 
 def estrai_dati_fattura(file_input, filename="fattura.pdf", api_key=None):
