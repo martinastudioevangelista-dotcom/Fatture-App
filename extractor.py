@@ -1,16 +1,26 @@
 # === INIZIO FILE extractor.py ===
 """
-extractor.py - VERSIONE STABILE CONSOLIDATA (BASE SICURA + MIME TYPE)
-- Mantiene intatta la logica di lettura collaudata per fatture italiane ed estere.
-- Inclusa la funzione _rileva_mime_type per compatibilità totale con app.py.
+extractor.py - VERSIONE DEFINITIVA ORDINATA (ORDINE DI SCOPO CORRETTO)
+- Tutte le funzioni di supporto e file handling definite PRIMA di estrai_dati_fattura.
+- Zero NameError anche dopo il reset o F5.
 """
 
 import base64
 from datetime import datetime
 import json
 import re
+import threading
+import time
 import fitz  # PyMuPDF
 
+
+_FITZ_LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
+_PACER_LOCK = threading.Lock()
+_LAST_AI_CALL_TS = 0.0
+_GEMINI_MODELS_CACHE = {}
+_PREFERRED_MODEL_BY_KEY = {}
+_MODEL_COOLDOWN_UNTIL = {}
 
 KNOWN_BUYER_PIVAS = {"09847131217", "09218491216"}
 
@@ -881,187 +891,397 @@ def parser_proforma_professionista(testo):
     }
 
 
-def parser_commerciale_dinamico(testo: str, testo_visuale: str = "", blocchi_spaziali: list = None, celle_visive: list = None):
-    if not testo_visuale:
-        testo_visuale = testo
-    if blocchi_spaziali is None:
-        blocchi_spaziali = [b for b in testo.split("\n\n") if b.strip()]
-    if celle_visive is None:
-        celle_visive = []
+def _scopri_modelli_gemini(api_key: str):
+    import urllib.request
+    import urllib.error
 
-    vat_list = estrai_vat_ids(testo_visuale)
-    has_foreign_vat = any(p != "IT" for p, _, _, _ in vat_list)
+    with _CACHE_LOCK:
+        if api_key in _GEMINI_MODELS_CACHE:
+            return _GEMINI_MODELS_CACHE[api_key], None
 
-    blocco_seller, blocco_buyer = _separa_blocchi_fornitore_cliente(
-        blocchi_spaziali, testo_visuale, has_foreign_vat=has_foreign_vat
+    fallback = [
+        "models/gemini-2.0-flash",
+        "models/gemini-2.5-flash-lite",
+        "models/gemini-2.0-flash-lite",
+        "models/gemini-flash-latest",
+        "models/gemini-1.5-flash-latest",
+        "models/gemini-1.5-flash",
+    ]
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+        attivi = []
+        for m in info.get("models", []):
+            name = m.get("name", "")
+            methods = m.get("supportedGenerationMethods", [])
+            if "generateContent" not in methods:
+                continue
+            nl = name.lower()
+            if any(bad in nl for bad in (
+                "argon", "gemini-4", "gemini-3", "tts", "image", "embedding",
+                "aqa", "robotics", "computer-use", "audio", "native", "dialog", "veo", "imagen", "exp"
+            )):
+                continue
+            if "gemini" in nl and "flash" in nl:
+                attivi.append(name)
+
+        def score(n):
+            nl = n.lower().replace("models/", "")
+            if nl == "gemini-2.0-flash":
+                return 0
+            if nl == "gemini-2.5-flash-lite":
+                return 1
+            if nl == "gemini-2.0-flash-lite":
+                return 2
+            if nl == "gemini-flash-latest":
+                return 3
+            if nl == "gemini-1.5-flash-latest":
+                return 4
+            if nl == "gemini-1.5-flash":
+                return 5
+            return 6
+
+        attivi.sort(key=score)
+        scelti = attivi[:6] if attivi else fallback
+        if attivi:
+            with _CACHE_LOCK:
+                _GEMINI_MODELS_CACHE[api_key] = scelti
+        return scelti, None
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            body = str(e)
+        return fallback, f"HTTP {e.code}: {body[:140]}"
+    except Exception as e:
+        return fallback, str(e)
+
+
+def _attendi_pacer_ai(min_gap: float = 0.45):
+    global _LAST_AI_CALL_TS
+    with _PACER_LOCK:
+        now = time.time()
+        wait_s = min_gap - (now - _LAST_AI_CALL_TS)
+        if wait_s > 0:
+            time.sleep(wait_s)
+        _LAST_AI_CALL_TS = time.time()
+
+
+def _chiama_ai_vision(file_bytes: bytes, filename: str, api_key: str, mime_type: str, testo_estratto: str = "", pagine_testo: list = None):
+    import urllib.request
+    import urllib.error
+
+    k = str(api_key).strip()
+    immagini = _renderizza_pagine_smart(file_bytes, mime_type, pagine_testo=pagine_testo)
+
+    prompt_universale = (
+        "Sei un esperto contabile specializzato in fatturazione elettronica italiana (FPR12 SdI) e fatture estere (UE ed Extra-UE). "
+        "Analizza i dati e le immagini della fattura allegata (inclusi loghi grafici, riquadri e tabelle finali), qualunque sia la lingua (EN, FR, DE, ES, IT, ecc.).\n"
+        "REGOLE CRITICHE ASSOLUTE:\n"
+        "1. CEDENTE (cedente_*): è SEMPRE il fornitore estero o italiano che EMETTE la fattura.\n"
+        "   - cedente_denominazione: inserisci SOLO la ragione sociale/nome dell'azienda (es. 'SGB FINANCE' o 'ELVSTRØM SAILS'). MAI inserire l'indirizzo, la via, il CAP o la città dentro la denominazione!\n"
+        "   - cedente_indirizzo: inserisci SOLO la via del fornitore (es. '69 AVENUE DE FLANDRE').\n"
+        "   - cedente_piva: P.IVA/VAT ID del fornitore senza prefisso paese duplicato. MAI codici SEPA tipo FR75ZZZ...\n"
+        "2. CESSIONARIO (cessionario_*): è SEMPRE l'acquirente/cliente intestatario (es. 'SRL SRL 4SALE', 'FLOREM S.R.L.', 'CASAZEN S.R.L.'). Ignora eventuali 'Adresse de livraison' / 'Ship to' se diversi dal cliente.\n"
+        "   - cessionario_denominazione: SOLO il nome del cliente.\n"
+        "   - cessionario_indirizzo: indirizzo del cliente. NON assegnare MAI l'indirizzo del fornitore al cliente!\n"
+        "3. CODICI: tipo_documento SOLO tra TD01, TD04, TD17, TD18, TD24. modalita_pagamento SOLO codice MP valido (MP05 bonifico, MP19 prelievo/SEPA, MP08 carta). Paesi ISO-2 (GB, GR, FR, DE, IE, US, IT).\n"
+        "4. QUADRATURA CONTABILE ED ESENZIONI (FONDAMENTALE):\n"
+        "   - Se la fattura è esente da IVA, a 0% IVA, canone estero o reverse charge (es. '0%', '0.00', 'exonérée', 'TVA: 0.00', 'MwSt: 0.00', 'art. 44', Intra-UE):\n"
+        "     IMPOSTA DEVE ESSERE 0.00 e ALIQUOTA_PREVALENTE DEVE ESSERE 0.0! IMPONIBILE = TOTALE_DOCUMENTO.\n"
+        "     NON inventare MAI il 22% di IVA e NON scorporare MAI importi netti fittizi se l'IVA non è esposta in fattura!\n"
+        "   - Se c'è un acconto/deposito già pagato ('Acompte', 'Deposit', 'Acconto'), metti quell'importo nel campo 'acconto' (altrimenti 0.0) e lascia in totale_documento il lordo fattura (Total TTC = imponibile + imposta).\n"
+        "Rispondi ESCLUSIVAMENTE con un JSON valido (oggetto singolo) con queste chiavi esatte:\n"
+        "cedente_denominazione, cedente_paese, cedente_piva, cedente_cf, cedente_indirizzo, cedente_cap, cedente_comune, cedente_provincia, "
+        "cessionario_denominazione, cessionario_paese, cessionario_piva, cessionario_cf, cessionario_indirizzo, cessionario_cap, cessionario_comune, cessionario_provincia, "
+        "numero_documento, data_documento, tipo_documento, imponibile, aliquota_prevalente, imposta, ritenuta, acconto, totale_documento, natura, iban, data_scadenza, modalita_pagamento, valuta, descrizione."
     )
+    if testo_estratto and len(testo_estratto.strip()) > 30:
+        prompt_universale += f"\n\nTESTO COMPLETO DEL DOCUMENTO (tutte le pagine):\n{testo_estratto[:11000]}"
 
-    ced_paese, ced_piva = "", ""
-    ced_is_group = False
-    cess_paese, cess_piva = "IT", ""
+    if k.startswith("sk-"):
+        try:
+            content_parts = [{"type": "text", "text": prompt_universale}]
+            for m_type, raw_bytes in immagini:
+                b64 = base64.b64encode(raw_bytes).decode("utf-8")
+                content_parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{m_type};base64,{b64}", "detail": "high"},
+                })
 
-    for paese, cod, _pos, is_grp in vat_list:
-        if cod in KNOWN_BUYER_PIVAS or (paese == "IT" and blocco_buyer and cod in blocco_buyer):
-            if not cess_piva:
-                cess_paese, cess_piva = "IT", cod
-        elif paese != "IT":
-            if not ced_piva or (ced_is_group and not is_grp):
-                ced_paese, ced_piva, ced_is_group = paese, cod, is_grp
-        else:
-            if not has_foreign_vat and not ced_piva:
-                ced_paese, ced_piva = "IT", cod
-            elif has_foreign_vat and not cess_piva:
-                cess_paese, cess_piva = "IT", cod
+            req = urllib.request.Request(
+                "https://api.openai.com/v1/chat/completions",
+                data=json.dumps({
+                    "model": "gpt-4o-mini",
+                    "temperature": 0.0,
+                    "response_format": {"type": "json_object"},
+                    "messages": [{"role": "user", "content": content_parts}],
+                }).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {k}",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=22) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+                return _parse_ai_json_text(res["choices"][0]["message"]["content"]), None, "OpenAI Vision GPT-4o-mini"
+        except Exception as e:
+            return None, str(e), None
 
-    if ced_piva in KNOWN_BUYER_PIVAS:
-        cess_paese, cess_piva = "IT", ced_piva
-        ced_paese, ced_piva = "", ""
+    modelli_gemini, err_list = _scopri_modelli_gemini(k)
+    if err_list and ("400" in err_list or "403" in err_list or "API_KEY_INVALID" in err_list):
+        return None, f"Chiave Gemini non valida o non abilitata ({err_list})", None
 
-    if not ced_paese:
-        ced_paese = rileva_paese_da_blocco(blocco_seller, "")
-    if not ced_paese:
-        iban_tmp = estrai_iban_universale(testo_visuale)
-        if iban_tmp and not iban_tmp.startswith("IT"):
-            ced_paese = normalizza_codice_paese(iban_tmp[:2], "IT")
-    if not ced_paese:
-        ced_paese = rileva_paese_da_blocco(testo_visuale, "IT")
+    with _CACHE_LOCK:
+        pref = _PREFERRED_MODEL_BY_KEY.get(k)
+    if pref:
+        modelli_gemini = [pref] + [m for m in modelli_gemini if m != pref]
 
-    ced_nome = _estrai_nome_azienda_da_blocco(blocco_seller, testo_visuale, "FORNITORE", is_seller=True)
-    ced_via, ced_cap, ced_com, ced_prov = estrai_indirizzo_cap_comune(blocco_seller, ced_paese)
+    primo_errore = err_list or ""
+    parts = [{"text": prompt_universale}]
+    for mt, raw_b in immagini:
+        parts.append({"inline_data": {"mime_type": mt, "data": base64.b64encode(raw_b).decode("utf-8")}})
 
-    cess_nome = _estrai_nome_azienda_da_blocco(blocco_buyer, testo_visuale, "CLIENTE", is_seller=False)
-    cess_via, cess_cap, cess_com, cess_prov = estrai_indirizzo_cap_comune(blocco_buyer, cess_paese)
+    def prova_modelli(ignora_cooldown_temporaneo=False):
+        nonlocal primo_errore
+        now_ts = time.time()
+        visto_congestione = False
 
-    if not cess_piva and re.search(r"\bcasazen\b", testo_visuale, re.IGNORECASE):
-        cess_piva = "09847131217"
+        for m_full in modelli_gemini:
+            m_path = m_full if m_full.startswith("models/") else f"models/{m_full}"
+            with _CACHE_LOCK:
+                cool_until = _MODEL_COOLDOWN_UNTIL.get(m_path, 0.0)
+            if now_ts < cool_until:
+                if (cool_until - now_ts) > 120.0 or not ignora_cooldown_temporaneo:
+                    continue
 
-    num_doc = _cerca_valore_in_celle(
-        celle_visive,
-        r"^(?:Facture|Fattura|Invoice)\s*(?:N[°oº.]?|Nr\.?|Number|Num[ée]ro|#)$",
-        r"\b([A-Za-z0-9][A-Za-z0-9/\-_.]{1,24})\b",
-    )
-    if not num_doc:
-        m_nd = re.search(
-            r"(?:Invoice\s*(?:Number|No\.?|#|ID)|Tax\s*Invoice\s*(?:No\.?|#)|Document\s*(?:No\.?|Number)|"
-            r"Rechnungsnummer|Rechnung\s*(?:Nr\.?|Nummer)|Facture\s*(?:N[°oº.]?|Num[ée]ro)|Factura\s*(?:N[°oº.]?|N[úu]mero)|"
-            r"Fattura\s*(?:N[°oº.]?|nr?\.?|numero|n\.?)|Doc\.?\s*(?:nr?\.?|n\.?))"
-            r"[\s:–#-]*([A-Za-z0-9][A-Za-z0-9/\-_.]{0,25})",
-            testo_visuale,
-            re.IGNORECASE,
-        )
-        if m_nd:
-            val_n = m_nd.group(1).strip()
-            if val_n.lower() not in {"date", "data", "del", "canone", "elettronica", "ordinaria", "proforma", "differita", "total", "eur", "usd"}:
-                num_doc = val_n
-    if not num_doc:
-        num_doc = "1"
+            _attendi_pacer_ai(0.45)
+            gen_cfg = {"temperature": 0.0}
+            if "2.5" in m_path.lower() and "pro" not in m_path.lower():
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
-    prefer_us = ced_paese == "US"
-    data_doc = ""
-    dt_cell = _cerca_valore_in_celle(
-        celle_visive,
-        r"^(?:Date|Invoice\s*Date|Data\s*di\s*fatturazione|Data\s*(?:fattura|documento)?)$",
-        r"(.{6,25})",
-    )
-    if dt_cell:
-        data_doc = parse_data_universale(dt_cell, prefer_us=prefer_us)
+            for attempt_cfg in (gen_cfg, {"temperature": 0.0}):
+                try:
+                    req = urllib.request.Request(
+                        f"https://generativelanguage.googleapis.com/v1beta/{m_path}:generateContent?key={k}",
+                        data=json.dumps({
+                            "contents": [{"parts": parts}],
+                            "generationConfig": attempt_cfg,
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req, timeout=18) as resp:
+                        res = json.loads(resp.read().decode("utf-8"))
+                        txt_out = res["candidates"][0]["content"]["parts"][0]["text"]
+                        data = _parse_ai_json_text(txt_out)
+                        if data:
+                            with _CACHE_LOCK:
+                                _PREFERRED_MODEL_BY_KEY[k] = m_path
+                            return data, f"{m_path.replace('models/', '')} Vision", False
+                    break
+                except urllib.error.HTTPError as he:
+                    try:
+                        msg = he.read().decode("utf-8", errors="ignore")
+                    except Exception:
+                        msg = str(he)
+                    if he.code == 400 and "thinkingConfig" in attempt_cfg:
+                        continue
+                    if he.code == 404:
+                        with _CACHE_LOCK:
+                            _MODEL_COOLDOWN_UNTIL[m_path] = time.time() + 86400.0
+                            if _PREFERRED_MODEL_BY_KEY.get(k) == m_path:
+                                _PREFERRED_MODEL_BY_KEY.pop(k, None)
+                    elif he.code in (429, 503):
+                        with _CACHE_LOCK:
+                            if _PREFERRED_MODEL_BY_KEY.get(k) == m_path:
+                                _PREFERRED_MODEL_BY_KEY.pop(k, None)
+                        is_daily_zero = ("limit: 0" in msg) or ("PerDay" in msg) or ("argon" in m_path)
+                        cool_sec = 86400.0 if is_daily_zero else (20.0 if he.code == 503 else 15.0)
+                        if not is_daily_zero:
+                            visto_congestione = True
+                        with _CACHE_LOCK:
+                            _MODEL_COOLDOWN_UNTIL[m_path] = time.time() + cool_sec
+                    if not primo_errore or ("404" in primo_errore and he.code != 404):
+                        primo_errore = f"HTTP {he.code} ({m_path}): {msg[:130]}"
+                    break
+                except Exception as ex:
+                    if not primo_errore:
+                        primo_errore = str(ex)
+                    break
+        return None, None, visto_congestione
 
-    if not data_doc:
-        m_dt_lbl = re.search(
-            r"(?:Invoice\s*Date|Date\s*of\s*Issue|Issue\s*Date|Billing\s*Date|Rechnungsdatum|Date\s*de\s*facture|Fecha\s*de\s*factura|Data\s*di\s*fatturazione|Data\s*(?:fattura|documento)?)[\s:–-]*([^\n]{6,30})",
-            testo_visuale,
-            re.IGNORECASE,
-        )
-        if m_dt_lbl:
-            data_doc = parse_data_universale(m_dt_lbl.group(1), prefer_us=prefer_us)
-    if not data_doc:
-        data_doc = parse_data_universale(testo_visuale, prefer_us=prefer_us) or datetime.today().strftime("%Y-%m-%d")
+    data, mod_ok, retry_congestione = prova_modelli(ignora_cooldown_temporaneo=False)
+    if data:
+        return data, None, mod_ok
 
-    data_scad = data_doc
-    scad_cell = _cerca_valore_in_celle(
-        celle_visive,
-        r"^(?:Ech[ée]ance|Due\s*Date|Scadenza(?:\s*Pagamento)?)$",
-        r"(.{6,25})",
-    )
-    if scad_cell:
-        scad_p = parse_data_universale(scad_cell, prefer_us=prefer_us)
-        if scad_p:
-            data_scad = scad_p
-    else:
-        m_scad_lbl = re.search(
-            r"(?:Due\s*Date|Payment\s*Due|Ech[ée]ance|F[äa]lligkeitsdatum|Date\s*d'[ée]ch[ée]ance|Fecha\s*de\s*vencimiento|Data\s*scadenza(?:\s*pagamento)?|Scadenza)[\s:–-]*([^\n]{6,30})",
-            testo_visuale,
-            re.IGNORECASE,
-        )
-        if m_scad_lbl:
-            scad_parsed = parse_data_universale(m_scad_lbl.group(1), prefer_us=prefer_us)
-            if scad_parsed:
-                data_scad = scad_parsed
+    if retry_congestione:
+        time.sleep(6.0)
+        data2, mod_ok2, _ = prova_modelli(ignora_cooldown_temporaneo=True)
+        if data2:
+            return data2, None, mod_ok2
 
-    imponibile, imposta, aliquota, totale, ritenuta, acconto, valuta = _estrai_importi_multilingua(
-        testo_visuale, celle_visive=celle_visive
-    )
-    if imponibile == 0.0 and totale > 0.0 and imposta == 0.0:
-        imponibile = totale
+    return None, f"Gemini AI non riuscita: {primo_errore[:150]}", None
 
-    if aliquota is None:
-        if ced_paese != "IT" and imposta == 0.0:
-            aliquota = 0.0
-        elif imponibile > 0 and imposta > 0:
-            aliquota = round((imposta / imponibile) * 100.0, 2)
-        else:
-            aliquota = 22.0 if ced_paese == "IT" else 0.0
 
-    tipo_doc = "TD01"
-    if re.search(r"\b(credit\s*note|nota\s*di\s*credito|avoir|gutschrift|abono)\b", testo_visuale, re.IGNORECASE):
-        tipo_doc = "TD04"
-
-    iban_doc = estrai_iban_universale(testo_visuale)
-    natura_val = ""
-    if ced_paese != "IT" and aliquota == 0.0:
-        natura_val = "N3.2" if ced_paese in EU_COUNTRIES else "N2.2"
-
-    metodo_pag = "MP05"
-    if re.search(r"(?:prelievo|sepa|addebito\s*sepa)", testo_visuale, re.IGNORECASE):
-        metodo_pag = "MP19"
-
+def _rileva_mime_type(file_bytes: bytes, filename: str) -> str:
+    if file_bytes[:4] == b"%PDF":
+        return "application/pdf"
+    if file_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if file_bytes[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    ext = str(filename).lower().rsplit(".", 1)[-1] if "." in str(filename) else ""
     return {
-        "tipo_documento": tipo_doc,
-        "numero_documento": num_doc,
-        "data_documento": data_doc,
-        "cedente_denominazione": fn,
-        "cedente_paese": ced_paese,
-        "cedente_piva": fp,
-        "cedente_cf": fp,
-        "cedente_indirizzo": f_via,
-        "cedente_cap": f_cap,
-        "cedente_comune": f_com,
-        "cedente_provincia": f_prov,
-        "cessionario_denominazione": cn,
-        "cessionario_paese": c_paese,
-        "cessionario_piva": cp,
-        "cliente_piva": cp,
-        "cessionario_cf": cp,
-        "cliente_cf": cp,
-        "cessionario_indirizzo": c_via,
-        "cessionario_cap": c_cap,
-        "cessionario_comune": c_com,
-        "cessionario_provincia": c_prov,
-        "imponibile": round(imp, 2),
-        "aliquota_prevalente": round(aliq, 2),
-        "aliquota_iva": round(aliq, 2),
-        "imposta": round(tax, 2),
-        "ritenuta": round(rit, 2),
-        "acconto": round(acc, 2),
-        "totale_documento": round(tot, 2),
-        "totale": round(tot, 2),
-        "natura": natura_val,
-        "iban": iban_val,
-        "data_scadenza": scad,
-        "scadenza": scad,
-        "modalita_pagamento": metodo_pag,
-        "valuta": valuta,
-    }
+        "pdf": "application/pdf",
+        "png": "image/png",
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "webp": "image/webp",
+        "tif": "image/tiff",
+        "tiff": "image/tiff",
+    }.get(ext, "application/pdf")
+
+
+def _estrai_celle_e_righe(page, page_idx: int):
+    words = page.get_text("words") or []
+    if not words:
+        return [], page.get_text("text") or ""
+
+    words_sorted = sorted(words, key=lambda w: (round(w[1] / 6.0), w[0]))
+    righe_txt = []
+    celle = []
+    curr_y = None
+    curr_line = []
+
+    def flush_line(line_words):
+        line_words.sort(key=lambda w: w[0])
+        righe_txt.append(" ".join(w[4] for w in line_words))
+        curr_cell = [line_words[0]]
+        for w in line_words[1:]:
+            if (w[0] - curr_cell[-1][2]) > 14.0:
+                celle.append((
+                    page_idx,
+                    curr_cell[0][0],
+                    min(x[1] for x in curr_cell),
+                    curr_cell[-1][2],
+                    max(x[3] for x in curr_cell),
+                    " ".join(x[4] for x in curr_cell),
+                ))
+                curr_cell = [w]
+            else:
+                curr_cell.append(w)
+        celle.append((
+            page_idx,
+            curr_cell[0][0],
+            min(x[1] for x in curr_cell),
+            curr_cell[-1][2],
+            max(x[3] for x in curr_cell),
+            " ".join(x[4] for x in curr_cell),
+        ))
+
+    for w in words_sorted:
+        if curr_y is None or abs(w[1] - curr_y) <= 6.0:
+            curr_line.append(w)
+            if curr_y is None:
+                curr_y = w[1]
+        else:
+            flush_line(curr_line)
+            curr_y = w[1]
+            curr_line = [w]
+    if curr_line:
+        flush_line(curr_line)
+
+    return celle, "\n".join(righe_txt)
+
+
+def _estrai_testo_e_blocchi(file_bytes: bytes, mime_type: str):
+    pagine_testo = []
+    pagine_visuali = []
+    blocchi_spaziali = []
+    celle_visive = []
+    doc = None
+
+    try:
+        if mime_type == "application/pdf":
+            doc = fitz.open(stream=file_bytes, filetype="pdf")
+            for p_idx, page in enumerate(doc):
+                pagine_testo.append(page.get_text("text") or "")
+                celle_p, righe_visive_p = _estrai_celle_e_righe(page, p_idx)
+                celle_visive.extend(celle_p)
+                pagine_visuali.append(righe_visive_p)
+
+                raw_blocks = [
+                    b for b in (page.get_text("blocks") or [])
+                    if len(b) >= 5 and isinstance(b[4], str) and b[4].strip()
+                ]
+                raw_blocks.sort(key=lambda b: (round(b[1] / 25), b[0]))
+
+                merged_blocks = []
+                for b in raw_blocks:
+                    bx0, by0, bx1, by1, btxt = b[0], b[1], b[2], b[3], b[4].strip()
+                    unito = False
+                    for i in range(len(merged_blocks) - 1, -1, -1):
+                        mx0, my0, mx1, my1, mtxt = merged_blocks[i]
+                        if abs(bx0 - mx0) <= 35 and 0 <= (by0 - my1) <= 35:
+                            merged_blocks[i] = (
+                                min(mx0, bx0), my0, max(mx1, bx1), by1, mtxt + "\n" + btxt
+                            )
+                            unito = True
+                            break
+                    if not unito:
+                        merged_blocks.append((bx0, by0, bx1, by1, btxt))
+
+                for b in merged_blocks:
+                    blocchi_spaziali.append(b[4])
+        else:
+            pagine_testo = [""]
+            pagine_visuali = [""]
+    except Exception:
+        pagine_testo = [""]
+        pagine_visuali = [""]
+    finally:
+        if doc:
+            doc.close()
+
+    testo_unito = "\n".join(pagine_testo).strip()
+    testo_visuale = "\n".join(pagine_visuali).strip()
+
+    if len(testo_unito) < 30:
+        try:
+            import io
+            from PIL import Image
+            import pytesseract
+
+            ocr_pages = []
+            if mime_type == "application/pdf":
+                doc_ocr = fitz.open(stream=file_bytes, filetype="pdf")
+                for idx, page in enumerate(doc_ocr):
+                    if idx >= 8:
+                        break
+                    pix = page.get_pixmap(dpi=200)
+                    img = Image.open(io.BytesIO(pix.tobytes("png")))
+                    txt_ocr = pytesseract.image_to_string(img, lang="ita+eng")
+                    if txt_ocr.strip():
+                        ocr_pages.append(txt_ocr)
+                doc_ocr.close()
+            else:
+                img = Image.open(io.BytesIO(file_bytes))
+                txt_ocr = pytesseract.image_to_string(img, lang="ita+eng")
+                if txt_ocr.strip():
+                    ocr_pages.append(txt_ocr)
+
+            if ocr_pages:
+                pagine_testo = ocr_pages
+                testo_unito = "\n".join(ocr_pages).strip()
+                testo_visuale = testo_unito
+                blocchi_spaziali = [b.strip() for b in testo_unito.split("\n\n") if b.strip()]
+        except Exception:
+            pass
+
+    return testo_unito, testo_visuale, blocchi_spaziali, celle_visive, pagine_testo
 
 
 def estrai_dati_fattura(file_input, filename="fattura.pdf", api_key=None):
