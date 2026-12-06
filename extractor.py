@@ -1,6 +1,6 @@
 """
-extractor.py - Motore di Estrazione AI Multimodale + Parser Locale Amazon & Estero
-Ottimizzato per Studio Commerciale (SdI v1.2.2 / CONSPAY)
+extractor.py - Motore di Estrazione AI Multimodale con Auto-Discovery Modelli
+Supporto specifico: Ordini Amazon, Fatture Italiane ed Estere.
 """
 
 from datetime import datetime
@@ -16,6 +16,8 @@ from PIL import Image
 
 _FITZ_LOCK = threading.Lock()
 _PACER_LOCK = threading.Lock()
+_MODELLI_CACHE_LOCK = threading.Lock()
+_MODELLI_DISPONIBILI = []
 _LAST_CALL_TS = 0.0
 
 MESI_ITA = {
@@ -144,6 +146,39 @@ Rispondi SOLO con questo oggetto JSON, senza markdown e senza spiegazioni:
 }
 """
 
+def _ottieni_modelli_gemini_attivi(api_key):
+    global _MODELLI_DISPONIBILI
+    with _MODELLI_CACHE_LOCK:
+        if _MODELLI_DISPONIBILI:
+            return _MODELLI_DISPONIBILI
+
+        trovati = []
+        try:
+            genai.configure(api_key=api_key)
+            for m in genai.list_models():
+                metodi = getattr(m, "supported_generation_methods", [])
+                if "generateContent" in metodi:
+                    nome_c = m.name.replace("models/", "")
+                    if "embedding" not in nome_c.lower() and "aqa" not in nome_c.lower():
+                        trovati.append(nome_c)
+        except Exception:
+            pass
+
+        if trovati:
+            # Ordiniamo: i modelli flash più recenti per primi
+            def peso(x):
+                xl = x.lower()
+                if "flash" in xl:
+                    return 0
+                if "pro" in xl:
+                    return 1
+                return 2
+            trovati.sort(key=peso)
+            _MODELLI_DISPONIBILI = trovati
+            return _MODELLI_DISPONIBILI
+
+        return ["gemini-1.5-flash-latest", "gemini-pro"]
+
 def _chiama_gemini(file_bytes, filename, api_key, testo_pdf=""):
     _pacing_chiamata_ai()
     try:
@@ -169,10 +204,10 @@ def _chiama_gemini(file_bytes, filename, api_key, testo_pdf=""):
     if pil_img:
         parti_input.append(pil_img)
 
-    modelli = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro"]
+    modelli_da_provare = _ottieni_modelli_gemini_attivi(api_key)
     ultimo_errore = ""
 
-    for m_name in modelli:
+    for m_name in modelli_da_provare:
         try:
             model = genai.GenerativeModel(m_name)
             risposta = model.generate_content(parti_input)
@@ -185,7 +220,6 @@ def _chiama_gemini(file_bytes, filename, api_key, testo_pdf=""):
                 if m_j:
                     testo_risp = m_j.group(1).strip()
             
-            # Isolamento JSON puro
             m_braces = re.search(r"(\{[\s\S]*\})", testo_risp)
             if m_braces:
                 testo_risp = m_braces.group(1)
@@ -199,7 +233,7 @@ def _chiama_gemini(file_bytes, filename, api_key, testo_pdf=""):
     return None, None, f"Google Gemini non ha risposto: {ultimo_errore}"
 
 # =========================================================================
-# PARSER LOCALE SPECIALIZZATO AMAZON & ESTERO (Attivo anche senza AI)
+# PARSER LOCALE AUTOMATICO (Interviene sempre per Amazon ed Estero)
 # =========================================================================
 def parser_locale_amazon_ed_estero(testo, filename=""):
     dati = {
@@ -231,10 +265,10 @@ def parser_locale_amazon_ed_estero(testo, filename=""):
         "natura": "",
         "iban": "",
         "data_scadenza": datetime.today().strftime("%Y-%m-%d"),
-        "modalita_pagamento": "MP08"  # Carta di credito
+        "modalita_pagamento": "MP08"
     }
 
-    # 1. Numero Ordine / Documento Amazon (es. 408-1234567-1234567)
+    # Numero Ordine Amazon (es. 408-1234567-1234567)
     m_ord = re.search(r"\b(\d{3}-\d{7}-\d{7})\b", testo)
     if m_ord:
         dati["numero_documento"] = m_ord.group(1)
@@ -243,7 +277,7 @@ def parser_locale_amazon_ed_estero(testo, filename=""):
         if m_doc:
             dati["numero_documento"] = m_doc.group(1).strip()
 
-    # 2. Data Ordine
+    # Data Documento
     m_data = re.search(r"(?:data\s*(?:dell['\s]ordine|ordine|fattura)|order\s*date)[:\s]*([0-9]{1,2}[\s\/\-.][A-Za-z0-9]+[\s\/\-.][0-9]{2,4})", testo, re.IGNORECASE)
     if m_data:
         d_str = m_data.group(1).strip().lower()
@@ -261,7 +295,7 @@ def parser_locale_amazon_ed_estero(testo, filename=""):
             if m_std:
                 dati["data_documento"] = f"{m_std.group(3)}-{int(m_std.group(2)):02d}-{int(m_std.group(1)):02d}"
 
-    # 3. Fornitore (Amazon o Venditore Terzo Marketplace)
+    # Fornitore (Amazon o Marketplace Venduto da:)
     m_vend = re.search(r"(?:venduto\s*da|sold\s*by)[:\s]*([^\n\r,]+)", testo, re.IGNORECASE)
     if m_vend:
         v_nome = m_vend.group(1).strip()
@@ -270,20 +304,19 @@ def parser_locale_amazon_ed_estero(testo, filename=""):
             dati["cedente_piva"] = ""
             dati["cedente_indirizzo"] = ""
 
-    # Ricerca P.IVA Fornitore nel testo
+    # Ricerca P.IVA Fornitore
     m_piva = re.search(r"(?:partita\s*iva|p\.?\s*iva|vat\s*(?:id|number)?|cif|nif)[:\s]*([A-Z0-9]{8,15})", testo, re.IGNORECASE)
     if m_piva:
         p_trovata = m_piva.group(1).strip().upper()
         if dati["cedente_piva"] == "08973230967" and "amazon" not in dati["cedente_denominazione"].lower():
             dati["cedente_piva"] = p_trovata
 
-    # 4. Cliente (Indirizzo di spedizione / Intestatario)
+    # Cliente (Indirizzo Spedizione / Intestatario)
     m_cli = re.search(r"(?:indirizzo\s*di\s*(?:spedizione|consegna|fatturazione)|invia\s*a|spedito\s*a|shipping\s*address)[:\s]*\n*([^\n\r]+)\n+([^\n\r]+)", testo, re.IGNORECASE)
     if m_cli:
         dati["cessionario_denominazione"] = m_cli.group(1).strip()
         dati["cessionario_indirizzo"] = m_cli.group(2).strip()
 
-    # CAP e Città Cliente
     m_cap_com = re.search(r"\b(\d{5})\b\s+([A-Za-z\s]+?)(?:\s*\(([A-Z]{2})\))?(?:\n|$)", testo)
     if m_cap_com:
         dati["cessionario_cap"] = m_cap_com.group(1)
@@ -291,29 +324,22 @@ def parser_locale_amazon_ed_estero(testo, filename=""):
         if m_cap_com.group(3):
             dati["cessionario_provincia"] = m_cap_com.group(3)
 
-    # 5. Totali e Calcolo IVA
+    # Totali
     m_tot = re.search(r"(?:totale\s*(?:complessivo|ordine|fattura|eur)?|order\s*total|grand\s*total)[:\s]*[€$£]?\s*([0-9.,]+)", testo, re.IGNORECASE)
     if m_tot:
         tot_val = pulisci_cifra(m_tot.group(1))
         dati["totale_documento"] = tot_val
-        
-        # Cerca se l'IVA o il subtotale sono esposti
         m_iva = re.search(r"(?:di\s*cui\s*iva|imposta|vat|tax)[:\s]*[€$£]?\s*([0-9.,]+)", testo, re.IGNORECASE)
         m_sub = re.search(r"(?:totale\s*prima\s*delle\s*imposte|subtotale|imponibile|subtotal)[:\s]*[€$£]?\s*([0-9.,]+)", testo, re.IGNORECASE)
-        
         if m_iva and m_sub:
             dati["imponibile"] = pulisci_cifra(m_sub.group(1))
             dati["imposta"] = pulisci_cifra(m_iva.group(1))
         else:
-            # Scorporo 22%
             dati["imponibile"] = round(tot_val / 1.22, 2)
             dati["imposta"] = round(tot_val - dati["imponibile"], 2)
 
     return dati
 
-# =========================================================================
-# FUNZIONE PRINCIPALE DI ESTRAZIONE
-# =========================================================================
 def estrai_dati_fattura(file_input, filename="fattura.pdf", api_key=None):
     if hasattr(file_input, "read"):
         file_input.seek(0)
@@ -328,7 +354,7 @@ def estrai_dati_fattura(file_input, filename="fattura.pdf", api_key=None):
         except Exception:
             pass
 
-    # 1. Tentativo primario con Google Gemini AI
+    # 1. Tentativo con Gemini Auto-Discovery
     if api_key and len(str(api_key).strip()) > 10:
         dati_ai, motore, err_ai = _chiama_gemini(file_bytes, filename, str(api_key).strip(), testo_pdf)
         if dati_ai:
@@ -336,7 +362,7 @@ def estrai_dati_fattura(file_input, filename="fattura.pdf", api_key=None):
     else:
         err_ai = "Chiave Google non configurata"
 
-    # 2. Fallback automatico: Parser Deterministico Amazon / Estero / Locale
+    # 2. Fallback Deterministico Locale
     dati_locali = parser_locale_amazon_ed_estero(testo_pdf, filename)
     motore_locale = "Parser Locale Amazon/Documenti"
     
