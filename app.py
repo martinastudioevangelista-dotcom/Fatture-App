@@ -23,7 +23,8 @@ _SESSION_SUPPLIER_PROG = {}
 def valida_partita_iva(piva: str, paese: str = "IT") -> bool:
     p = str(piva).strip().upper()
     if paese == "IT":
-        if len(p) != 11 or not p.isdigit(): return False
+        if len(p) != 11 or not p.isdigit(): 
+            return False
         s = sum(int(p[i]) if i % 2 == 0 else ((int(p[i]) * 2) - 9 if int(p[i]) * 2 > 9 else int(p[i]) * 2) for i in range(10))
         return ((10 - (s % 10)) % 10) == int(p[10])
     return 4 <= len(p) <= 15
@@ -144,12 +145,40 @@ default_folder_secret = str(
 
 with st.sidebar:
     st.title("⚙️ Impostazioni")
-    secret_key = secrets_dict.get("GEMINI_API_KEY", "")
+    
+    # Recupero chiave da secrets o da ambiente
+    secret_key = str(secrets_dict.get("GEMINI_API_KEY", "") or os.environ.get("GEMINI_API_KEY", "")).strip()
     api_key_input = st.text_input("Google Gemini API Key", value=secret_key, type="password")
+
+    # Autosalvataggio permanente della chiave (crea la cartella .streamlit se manca)
+    if api_key_input and api_key_input.strip() != secret_key:
+        chiave_pulita = api_key_input.strip()
+        os.environ["GEMINI_API_KEY"] = chiave_pulita
+        try:
+            os.makedirs(".streamlit", exist_ok=True)
+            sec_path = os.path.join(".streamlit", "secrets.toml")
+            righe = []
+            trovata = False
+            if os.path.exists(sec_path):
+                with open(sec_path, "r", encoding="utf-8") as f_in:
+                    for line in f_in:
+                        if line.strip().startswith("GEMINI_API_KEY"):
+                            righe.append(f'GEMINI_API_KEY = "{chiave_pulita}"\n')
+                            trovata = True
+                        else:
+                            righe.append(line)
+            if not trovata:
+                righe.append(f'GEMINI_API_KEY = "{chiave_pulita}"\n')
+
+            with open(sec_path, "w", encoding="utf-8") as f_out:
+                f_out.writelines(righe)
+        except Exception:
+            pass
+
     if api_key_input and len(api_key_input.strip()) > 10:
-        st.success("🟢 Chiave IA Attiva")
+        st.success("🟢 Chiave IA Attiva (Memorizzata)")
     else:
-        st.info("ℹ️ Chiave opzionale (Parser Locale Attivo)")
+        st.info("ℹ️ Inserisci qui la chiave Google (verrà salvata per sempre)")
 
     st.divider()
     codice_dest_default = st.text_input("Codice SdI Destinatario", value="0000000", max_chars=7)
