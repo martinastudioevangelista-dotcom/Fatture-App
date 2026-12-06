@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import zipfile
+import google.generativeai as genai
 import pandas as pd
 import streamlit as st
 
@@ -146,11 +147,9 @@ default_folder_secret = str(
 with st.sidebar:
     st.title("⚙️ Impostazioni")
     
-    # Recupero chiave da secrets o da ambiente
     secret_key = str(secrets_dict.get("GEMINI_API_KEY", "") or os.environ.get("GEMINI_API_KEY", "")).strip()
     api_key_input = st.text_input("Google Gemini API Key", value=secret_key, type="password")
 
-    # Autosalvataggio permanente della chiave (crea la cartella .streamlit se manca)
     if api_key_input and api_key_input.strip() != secret_key:
         chiave_pulita = api_key_input.strip()
         os.environ["GEMINI_API_KEY"] = chiave_pulita
@@ -175,10 +174,19 @@ with st.sidebar:
         except Exception:
             pass
 
-    if api_key_input and len(api_key_input.strip()) > 10:
-        st.success("🟢 Chiave IA Attiva (Memorizzata)")
-    else:
-        st.info("ℹ️ Inserisci qui la chiave Google (verrà salvata per sempre)")
+    if st.button("🔍 Testa Connessione Chiave Google", use_container_width=True):
+        if not api_key_input:
+            st.error("Inserisci prima la chiave!")
+        else:
+            with st.spinner("Verifica in corso con Google..."):
+                try:
+                    genai.configure(api_key=api_key_input.strip())
+                    test_m = genai.GenerativeModel("gemini-1.5-flash")
+                    res = test_m.generate_content("Rispondi OK")
+                    if res and res.text:
+                        st.success("🟢 Chiave Google Funzionante al 100%!")
+                except Exception as ex_t:
+                    st.error(f"❌ Risposta Google: {ex_t}")
 
     st.divider()
     codice_dest_default = st.text_input("Codice SdI Destinatario", value="0000000", max_chars=7)
@@ -206,7 +214,7 @@ with st.sidebar:
     salva_anche_pdf = st.checkbox("Salva anche il PDF originale nel mese", value=False)
 
 st.title("🧾 AI Invoice to SdI / TeamSystem CONSPAY")
-st.caption("Fatturazione FPR12 v1.2.2 - Progressivo Fornitore nel Cloud e archiviazione per Cliente/Mese.")
+st.caption("Fatturazione FPR12 v1.2.2 - Supporto Ordini Amazon, Fatture Italiane ed Estere.")
 
 def genera_payload_e_xml(dati_dict, cod_dest_val, prog_idx=1):
     ced_p = dati_dict.get("cedente_paese", "IT") or "IT"
@@ -255,7 +263,7 @@ def genera_payload_e_xml(dati_dict, cod_dest_val, prog_idx=1):
         "modalita_pagamento": dati_dict.get("modalita_pagamento", "MP05"),
         "riepilogo_iva": [{"aliquota": aliq, "imponibile": imp, "imposta": iva, "natura": nat.strip().upper()}],
         "linee": [{
-            "descrizione": f"Prestazioni/Merci doc. n. {dati_dict.get('numero_documento', '1')}",
+            "descrizione": f"Merci/Servizi doc. n. {dati_dict.get('numero_documento', '1')}",
             "prezzo_totale": imp,
             "aliquota": aliq,
             "natura": nat.strip().upper() if aliq == 0.0 else ""
@@ -350,9 +358,7 @@ def render_scheda_fattura(item):
     if item.get("motore_usato"):
         st.caption(f"⚙️ Motore utilizzato: **{item['motore_usato']}** | Progressivo Fornitore: **{prog_num:05d}**")
     if item.get("errore_ai"):
-        st.warning(f"⚠️ Avviso: {item['errore_ai']}")
-    if inv.get("valuta") and str(inv.get("valuta")).upper() != "EUR":
-        st.warning(f"💱 **Valuta estera rilevata ({inv['valuta']})**: verifica che gli importi siano convertiti in **EUR** prima di scaricare l'XML.")
+        st.warning(f"{item['errore_ai']}")
 
     st.markdown("#### 🔍 Soggetti Estratti")
     df_rep = pd.DataFrame([
@@ -392,7 +398,7 @@ def render_scheda_fattura(item):
             idx_td = {"TD01": 0, "TD17": 1, "TD04": 2, "TD24": 3}.get(tipo_doc_default, 0)
             tipo_doc = st.selectbox("Tipo Documento", opzioni_td, index=idx_td, key=f"td_{fid}").split(" - ")[0]
         with cd2:
-            num_doc = st.text_input("Numero Documento", value=str(inv.get("numero_documento", "1")), key=f"num_{fid}")
+            num_doc = st.text_input("Numero Documento / Ordine", value=str(inv.get("numero_documento", "1")), key=f"num_{fid}")
         with cd3:
             try:
                 d_val = datetime.strptime(str(inv.get("data_documento", ""))[:10], "%Y-%m-%d")
@@ -408,7 +414,7 @@ def render_scheda_fattura(item):
         col_ced, col_cess = st.columns(2)
 
         with col_ced:
-            st.markdown("**FORNITORE (Cedente / Prestatore)**")
+            st.markdown("**FORNITORE (Cedente / Prestatore / Venditore)**")
             ced_nome = st.text_input("Denominazione Fornitore", value=str(inv.get("cedente_denominazione", "")), key=f"ced_nom_{fid}")
             c_p1, c_p2, c_p3 = st.columns([1, 2, 2])
             ced_paese_val = str(inv.get("cedente_paese") or "IT")[:2].upper()
@@ -466,7 +472,7 @@ def render_scheda_fattura(item):
                 "MP12 - RiBa",
                 "MP01 - Contanti",
             ]
-            idx_met = {"MP05": 0, "MP08": 1, "MP19": 2, "MP12": 3, "MP01": 4}.get(metodo_default, 0)
+            idx_met = {"MP05": 0, "MP08": 1, "MP19": 2, "MP12": 3, "MP01": 4}.get(metodo_default, 1 if "amazon" in ced_nome.lower() else 0)
             metodo_pag = st.selectbox("Modalità Pagamento", metodi_list, index=idx_met, key=f"mp_{fid}").split(" - ")[0]
 
         st.markdown("---")
@@ -564,7 +570,7 @@ def render_scheda_fattura(item):
         c_down1, c_down2 = st.columns([2, 1])
         with c_down1:
             if is_ok:
-                st.success(f"✅ **Quadratura e Dati Fiscali Validi**: `{item['xml_filename']}` conforme AdE / SdI.")
+                st.success(f"✅ **Dati e Quadratura Validi**: `{item['xml_filename']}`.")
             else:
                 st.warning("⚠️ **Segnalazioni contabili:**")
                 for a in anomalie:
@@ -612,7 +618,7 @@ def render_scheda_fattura(item):
 col_up1, col_up2 = st.columns([4, 1])
 with col_up1:
     uploaded_files = st.file_uploader(
-        "Carica una o più fatture insieme (PDF, Immagini, XML o firmati .P7M)",
+        "Carica una o più fatture/ordini (PDF, Immagini, XML o firmati .P7M)",
         type=["pdf", "png", "jpg", "jpeg", "xml", "p7m"],
         accept_multiple_files=True
     )
@@ -623,7 +629,7 @@ with col_up2:
 
 if not uploaded_files:
     st.session_state["batch_order"] = []
-    st.info("👆 Carica una o più fatture (puoi selezionarne anche tante insieme) per iniziare.")
+    st.info("👆 Carica una o più fatture per iniziare.")
     st.stop()
 
 if force_reparse:
@@ -646,7 +652,7 @@ if jobs:
     max_w = min(3 if has_ai_key else 6, tot_el)
     path_scan_disco = dest_archivio if modo_archivio != "Google Drive (Cloud API)" else "./Archivio_Fatture_XML"
 
-    with st.status(f"Elaborazione veloce di {tot_el} fattura/e...", expanded=True) as status:
+    with st.status(f"Elaborazione veloce di {tot_el} documento/i...", expanded=True) as status:
         prog_bar = st.progress(0)
         msg_slot = st.empty()
         done_count = 0
@@ -671,7 +677,7 @@ if jobs:
                 msg_slot.write(f"⚡ Completata {done_count}/{tot_el}: **{res_item['orig_filename']}**")
                 prog_bar.progress(done_count / tot_el)
 
-        status.update(label=f"✅ Elaborazione completata ({tot_el} fatture lette)", state="complete", expanded=False)
+        status.update(label=f"✅ Elaborazione completata ({tot_el} documenti letti)", state="complete", expanded=False)
     st.rerun()
 
 st.session_state["batch_order"] = nuovi_fids
