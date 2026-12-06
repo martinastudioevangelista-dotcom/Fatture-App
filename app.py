@@ -174,12 +174,12 @@ with st.sidebar:
         except Exception:
             pass
 
-    # TEST CON AUTO-DISCOVERY MODELLI ATTIVI
+    # TEST MODELLO AGGIORNATO (Priorità a gemini-3.5-flash-lite)
     if st.button("🔍 Testa Connessione Chiave Google", use_container_width=True):
         if not api_key_input:
             st.error("Inserisci prima la chiave!")
         else:
-            with st.spinner("Rilevamento modelli attivi su Google..."):
+            with st.spinner("Connessione e verifica modelli attivi..."):
                 try:
                     genai.configure(api_key=api_key_input.strip())
                     modelli_trovati = []
@@ -190,16 +190,36 @@ with st.sidebar:
                             if "embedding" not in nome_c.lower() and "aqa" not in nome_c.lower():
                                 modelli_trovati.append(nome_c)
 
-                    if not modelli_trovati:
-                        st.warning("⚠️ Chiave valida ma nessun modello con supporto 'generateContent' abilitato.")
-                    else:
-                        # Priorità ai modelli flash
-                        modelli_trovati.sort(key=lambda x: (0 if "flash" in x.lower() else 1, x))
-                        modello_migliore = modelli_trovati[0]
-                        test_m = genai.GenerativeModel(modello_migliore)
-                        res = test_m.generate_content("Rispondi solo con: OK")
-                        st.success(f"🟢 Connessione Perfetta! Modello agganciato: **{modello_migliore}**")
-                        st.caption(f"Tutti i modelli attivi nel tuo profilo: {', '.join(modelli_trovati)}")
+                    # Priorità assoluta al nuovo gemini-3.5-flash-lite suggerito da Google
+                    def priorita_modello(nome):
+                        nl = nome.lower()
+                        if "3.5-flash-lite" in nl: return 0
+                        if "3.5-flash" in nl: return 1
+                        if "3.5" in nl: return 2
+                        if "flash-lite" in nl: return 3
+                        if "flash" in nl: return 4
+                        return 10
+
+                    modelli_trovati.sort(key=priorita_modello)
+
+                    connesso = False
+                    ultimo_err = ""
+                    for m_cand in modelli_trovati:
+                        try:
+                            test_m = genai.GenerativeModel(m_cand)
+                            res = test_m.generate_content("Rispondi solo OK")
+                            if res and res.text:
+                                st.success(f"🟢 Connessione Perfetta! Modello attivo: **{m_cand}**")
+                                st.caption(f"Lista modelli attivi nel tuo account: {', '.join(modelli_trovati[:6])}")
+                                connesso = True
+                                break
+                        except Exception as ex_single:
+                            ultimo_err = str(ex_single)
+                            continue
+
+                    if not connesso:
+                        st.error(f"❌ Nessun modello ha risposto: {ultimo_err}")
+
                 except Exception as ex_t:
                     st.error(f"❌ Risposta Google: {ex_t}")
 
