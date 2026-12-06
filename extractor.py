@@ -1,6 +1,6 @@
 """
 extractor.py - Motore di Estrazione AI Multimodale con Auto-Discovery Modelli
-Supporto specifico: Ordini Amazon, Fatture Italiane ed Estere.
+Supporto: gemini-3.5-flash-lite, Ordini Amazon, Fatture Italiane ed Estere.
 """
 
 from datetime import datetime
@@ -165,19 +165,19 @@ def _ottieni_modelli_gemini_attivi(api_key):
             pass
 
         if trovati:
-            # Ordiniamo: i modelli flash più recenti per primi
-            def peso(x):
-                xl = x.lower()
-                if "flash" in xl:
-                    return 0
-                if "pro" in xl:
-                    return 1
-                return 2
-            trovati.sort(key=peso)
+            def priorita_modello(nome):
+                nl = nome.lower()
+                if "3.5-flash-lite" in nl: return 0
+                if "3.5-flash" in nl: return 1
+                if "3.5" in nl: return 2
+                if "flash-lite" in nl: return 3
+                if "flash" in nl: return 4
+                return 10
+            trovati.sort(key=priorita_modello)
             _MODELLI_DISPONIBILI = trovati
             return _MODELLI_DISPONIBILI
 
-        return ["gemini-1.5-flash-latest", "gemini-pro"]
+        return ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-1.5-flash-latest"]
 
 def _chiama_gemini(file_bytes, filename, api_key, testo_pdf=""):
     _pacing_chiamata_ai()
