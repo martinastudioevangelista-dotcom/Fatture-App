@@ -174,17 +174,32 @@ with st.sidebar:
         except Exception:
             pass
 
+    # TEST CON AUTO-DISCOVERY MODELLI ATTIVI
     if st.button("🔍 Testa Connessione Chiave Google", use_container_width=True):
         if not api_key_input:
             st.error("Inserisci prima la chiave!")
         else:
-            with st.spinner("Verifica in corso con Google..."):
+            with st.spinner("Rilevamento modelli attivi su Google..."):
                 try:
                     genai.configure(api_key=api_key_input.strip())
-                    test_m = genai.GenerativeModel("gemini-1.5-flash")
-                    res = test_m.generate_content("Rispondi OK")
-                    if res and res.text:
-                        st.success("🟢 Chiave Google Funzionante al 100%!")
+                    modelli_trovati = []
+                    for m in genai.list_models():
+                        metodi = getattr(m, "supported_generation_methods", [])
+                        if "generateContent" in metodi:
+                            nome_c = m.name.replace("models/", "")
+                            if "embedding" not in nome_c.lower() and "aqa" not in nome_c.lower():
+                                modelli_trovati.append(nome_c)
+
+                    if not modelli_trovati:
+                        st.warning("⚠️ Chiave valida ma nessun modello con supporto 'generateContent' abilitato.")
+                    else:
+                        # Priorità ai modelli flash
+                        modelli_trovati.sort(key=lambda x: (0 if "flash" in x.lower() else 1, x))
+                        modello_migliore = modelli_trovati[0]
+                        test_m = genai.GenerativeModel(modello_migliore)
+                        res = test_m.generate_content("Rispondi solo con: OK")
+                        st.success(f"🟢 Connessione Perfetta! Modello agganciato: **{modello_migliore}**")
+                        st.caption(f"Tutti i modelli attivi nel tuo profilo: {', '.join(modelli_trovati)}")
                 except Exception as ex_t:
                     st.error(f"❌ Risposta Google: {ex_t}")
 
