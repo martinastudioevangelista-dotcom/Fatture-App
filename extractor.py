@@ -389,10 +389,8 @@ def _normalizza_dati(dati):
     elif tot == 0.0 and imp > 0.0:
         tot = round(imp + iva, 2)
 
+    # LA NATURA RESTA QUELLA REALE O VUOTA: NESSUN AUTOMATISMO FORZATO SU N3.2
     natura = str(dati.get("natura") or "").strip().upper()
-    if aliq == 0.0 or ced_p != "IT":
-        if not natura:
-            natura = "N3.2" if ced_p in {"AT", "BE", "BG", "CY", "CZ", "DE", "DK", "EE", "EL", "GR", "ES", "FI", "FR", "HR", "HU", "IE", "LT", "LU", "LV", "MT", "NL", "PL", "PT", "RO", "SE", "SI", "SK"} else "N2.2"
 
     dati["imponibile"] = imp
     dati["imposta"] = iva
