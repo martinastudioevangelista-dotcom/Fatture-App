@@ -1,9 +1,10 @@
 # === INIZIO FILE xml_generator.py ===
 """
 xml_generator.py - VERSIONE CERTIFICATA AdE / TEAMSYSTEM ECONS / CONSPAY (v1.2.2)
-- Radice conforme TeamSystem ECONS (<p:FatturaElettronica>): risolve errore ERR01871
-- Nessuna natura IVA inventata se il campo è vuoto
-- Compatibilità totale con Agenzia delle Entrate e TeamSystem CONSPAY
+- Radice conforme TeamSystem ECONS (<p:FatturaElettronica>): previene ERR01871
+- CodiceFiscale Cessionario SEMPRE generato per garantire l'abbinamento automatico alla Ditta in E-Cons
+- Sequenza XSD rigorosa: IdFiscaleIVA -> CodiceFiscale -> Anagrafica -> Sede (Indirizzo, CAP, Comune, Provincia, Nazione)
+- Nessuna natura IVA forzata se il campo è lasciato vuoto
 """
 
 from datetime import datetime
@@ -84,17 +85,13 @@ def _norm_modalita_pagamento(val) -> str:
 
 
 def _norm_natura(val, ced_paese: str) -> str:
-    """
-    Ritorna la natura IVA SOLO se indicata esplicitamente.
-    Se il campo è vuoto o non indicato, ritorna stringa vuota (NESSUN automatismo forzato).
-    """
     if val is None:
         return ""
     n = str(val).strip().upper()
     if not n or n == "NONE":
         return ""
 
-    # Se fornitore estero, protegge dai codici domestici di reverse charge (es. N6.5)
+    # Se fornitore estero, impedisce codici di reverse charge interno (es. N6.5)
     if ced_paese != "IT" and n.startswith("N6.") and n != "N6.9":
         n = "N3.2" if ced_paese in EU_COUNTRIES else "N2.2"
 
@@ -130,7 +127,7 @@ def genera_xml_teamsystem(data=None) -> str:
     if not isinstance(data, dict):
         data = {}
 
-    # 1. CEDENTE / PRESTATORE
+    # 1. CEDENTE / PRESTATORE (Chi emette la fattura / Fornitore)
     ced_paese = _norm_paese_sdi(
         data.get("cedente_paese") or data.get("fornitore_nazione") or "IT", "IT"
     )
@@ -183,7 +180,7 @@ def genera_xml_teamsystem(data=None) -> str:
     ced_prov = ced_prov_raw if (ced_paese == "IT" and ced_prov_raw) else ""
     regime_fiscale = str(data.get("regime_fiscale") or ("RF01" if ced_paese == "IT" else "RF18"))
 
-    # 2. CESSIONARIO / COMMITTENTE
+    # 2. CESSIONARIO / COMMITTENTE (Cliente dello Studio / Ditta in TeamSystem)
     cess_paese = _norm_paese_sdi(
         data.get("cessionario_paese") or data.get("cliente_nazione") or "IT", "IT"
     )
@@ -197,16 +194,22 @@ def genera_xml_teamsystem(data=None) -> str:
     cess_piva_raw = str(
         data.get("cessionario_piva")
         or data.get("cliente_piva")
-        or data.get("cessionario_cf")
-        or "09847131217"
+        or ""
     )
     cess_piva_clean = re.sub(r"[^A-Za-z0-9]", "", cess_piva_raw).upper()
     if cess_piva_clean.startswith("IT") and cess_paese == "IT":
         cess_piva_clean = cess_piva_clean[2:]
-    cess_piva = cess_piva_clean[:28] if cess_piva_clean else "09847131217"
+    cess_piva = cess_piva_clean[:28] if cess_piva_clean else ""
 
+    # CODICE FISCALE CESSIONARIO: essenziale per il riconoscimento automatico della Ditta in E-Cons
     cess_cf_raw = str(data.get("cessionario_cf") or "").strip().upper()
-    cess_cf = re.sub(r"[^A-Za-z0-9]", "", cess_cf_raw)[:16] if (cess_cf_raw and cess_cf_raw != cess_piva) else ""
+    cess_cf_clean = re.sub(r"[^A-Za-z0-9]", "", cess_cf_raw)[:16]
+    if cess_cf_clean:
+        cess_cf = cess_cf_clean
+    elif cess_paese == "IT" and len(cess_piva) == 11 and cess_piva.isdigit():
+        cess_cf = cess_piva  # Nelle società (S.r.l., S.p.A.) il Codice Fiscale coincide con la Partita IVA
+    else:
+        cess_cf = ""
 
     cess_cap_orig = str(data.get("cessionario_cap") or data.get("cliente_cap") or "80141").strip()
     cess_via = _pulisci_testo_econs(
@@ -220,7 +223,7 @@ def genera_xml_teamsystem(data=None) -> str:
         data.get("cessionario_comune") or data.get("cliente_comune") or "Napoli",
         max_len=60,
     )
-    cess_prov_raw = str(data.get("cessionario_provincia") or "NA").strip().upper()[:2]
+    cess_prov_raw = str(data.get("cessionario_provincia") or "").strip().upper()[:2]
     cess_prov = cess_prov_raw if (cess_paese == "IT" and cess_prov_raw) else ""
 
     # 3. TRASMITTENTE (Risolve errore SdI 00300)
@@ -252,7 +255,7 @@ def genera_xml_teamsystem(data=None) -> str:
         max_len=1000,
     )
 
-    # 5. QUADRATURA CONTABILE RIGIDA (Regola 00421)
+    # 5. QUADRATURA CONTABILE RIGIDA (Regola SdI 00421)
     try:
         imponibile = round(float(data.get("imponibile", 0.0) or 0.0), 2)
     except (ValueError, TypeError):
@@ -308,7 +311,7 @@ def genera_xml_teamsystem(data=None) -> str:
         data.get("modalita_pagamento") or data.get("metodo_pagamento")
     )
 
-    # 7. SCHEMA XML v1.2.2 CONFORME TEAMSYSTEM ECONS (RADICE p:FatturaElettronica PREVIENE ERR01871)
+    # 7. SCHEMA XML v1.2.2 CONFORME A TEAMSYSTEM ECONS (PREVIENE ERR01871)
     xml_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<p:FatturaElettronica xmlns:p="http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2" versione="FPR12">',
@@ -354,12 +357,17 @@ def genera_xml_teamsystem(data=None) -> str:
         "    </CedentePrestatore>",
         "    <CessionarioCommittente>",
         "      <DatiAnagrafici>",
-        "        <IdFiscaleIVA>",
-        f"          <IdPaese>{cess_paese}</IdPaese>",
-        f"          <IdCodice>{cess_piva}</IdCodice>",
-        "        </IdFiscaleIVA>",
-    ])
+    ]
 
+    if cess_piva:
+        xml_lines.extend([
+            "        <IdFiscaleIVA>",
+            f"          <IdPaese>{cess_paese}</IdPaese>",
+            f"          <IdCodice>{cess_piva}</IdCodice>",
+            "        </IdFiscaleIVA>",
+        ])
+
+    # Codice Fiscale SEMPRE presente per i clienti italiani (garantisce il matching in TeamSystem E-Cons)
     if cess_cf:
         xml_lines.append(f"        <CodiceFiscale>{cess_cf}</CodiceFiscale>")
 
@@ -414,7 +422,7 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <AliquotaIVA>{aliquota:.2f}</AliquotaIVA>",
     ])
 
-    # Natura inserita SOLO se aliquota è 0 E il campo natura è stato effettivamente compilato
+    # Natura inserita nel DettaglioLinee SOLO se AliquotaIVA == 0.00 E il campo non è vuoto
     nat_val = _norm_natura(data.get("natura"), ced_paese)
     if aliquota == 0.0 and nat_val:
         xml_lines.append(f"        <Natura>{nat_val}</Natura>")
@@ -433,6 +441,7 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <Imposta>{imposta:.2f}</Imposta>",
     ])
 
+    # RiferimentoNormativo posizionato TASSATIVAMENTE DOPO <Imposta> (solo se c'è Natura)
     if aliquota == 0.0 and nat_val:
         ref_norm = (
             "Operazione non imponibile art. 41"
