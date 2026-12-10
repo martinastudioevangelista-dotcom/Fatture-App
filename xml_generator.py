@@ -1,9 +1,10 @@
 # === INIZIO FILE xml_generator.py ===
 """
 xml_generator.py - VERSIONE CERTIFICATA AdE / TEAMSYSTEM ECONS / CONSPAY (v1.2.2)
+- Sintassi Python verificata (nessun errore di parentesi o import)
 - Radice conforme TeamSystem ECONS (<p:FatturaElettronica>): previene ERR01871
-- CodiceFiscale Cessionario SEMPRE generato per garantire l'abbinamento automatico alla Ditta in E-Cons
-- Sequenza XSD rigorosa: IdFiscaleIVA -> CodiceFiscale -> Anagrafica -> Sede (Indirizzo, CAP, Comune, Provincia, Nazione)
+- CodiceFiscale Cessionario SEMPRE generato per matching automatico della Ditta in E-Cons
+- Sequenza XSD rigorosa: IdFiscaleIVA -> CodiceFiscale -> Anagrafica -> Sede
 - Nessuna natura IVA forzata se il campo è lasciato vuoto
 """
 
@@ -91,7 +92,6 @@ def _norm_natura(val, ced_paese: str) -> str:
     if not n or n == "NONE":
         return ""
 
-    # Se fornitore estero, impedisce codici di reverse charge interno (es. N6.5)
     if ced_paese != "IT" and n.startswith("N6.") and n != "N6.9":
         n = "N3.2" if ced_paese in EU_COUNTRIES else "N2.2"
 
@@ -201,13 +201,13 @@ def genera_xml_teamsystem(data=None) -> str:
         cess_piva_clean = cess_piva_clean[2:]
     cess_piva = cess_piva_clean[:28] if cess_piva_clean else ""
 
-    # CODICE FISCALE CESSIONARIO: essenziale per il riconoscimento automatico della Ditta in E-Cons
+    # CODICE FISCALE CESSIONARIO: sempre generato per ditte italiane per il matching in E-Cons
     cess_cf_raw = str(data.get("cessionario_cf") or "").strip().upper()
     cess_cf_clean = re.sub(r"[^A-Za-z0-9]", "", cess_cf_raw)[:16]
     if cess_cf_clean:
         cess_cf = cess_cf_clean
     elif cess_paese == "IT" and len(cess_piva) == 11 and cess_piva.isdigit():
-        cess_cf = cess_piva  # Nelle società (S.r.l., S.p.A.) il Codice Fiscale coincide con la Partita IVA
+        cess_cf = cess_piva  # Nelle società (S.r.l., S.p.A.) il CF coincide con la Partita IVA
     else:
         cess_cf = ""
 
@@ -311,7 +311,7 @@ def genera_xml_teamsystem(data=None) -> str:
         data.get("modalita_pagamento") or data.get("metodo_pagamento")
     )
 
-    # 7. SCHEMA XML v1.2.2 CONFORME A TEAMSYSTEM ECONS (PREVIENE ERR01871)
+    # 7. SCHEMA XML v1.2.2 CONFORME TEAMSYSTEM ECONS (PREVIENE ERR01871)
     xml_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<p:FatturaElettronica xmlns:p="http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2" versione="FPR12">',
@@ -357,7 +357,7 @@ def genera_xml_teamsystem(data=None) -> str:
         "    </CedentePrestatore>",
         "    <CessionarioCommittente>",
         "      <DatiAnagrafici>",
-    ]
+    ])
 
     if cess_piva:
         xml_lines.extend([
@@ -367,7 +367,7 @@ def genera_xml_teamsystem(data=None) -> str:
             "        </IdFiscaleIVA>",
         ])
 
-    # Codice Fiscale SEMPRE presente per i clienti italiani (garantisce il matching in TeamSystem E-Cons)
+    # Codice Fiscale SEMPRE presente per i clienti italiani
     if cess_cf:
         xml_lines.append(f"        <CodiceFiscale>{cess_cf}</CodiceFiscale>")
 
