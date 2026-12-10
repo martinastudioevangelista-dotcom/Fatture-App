@@ -1,7 +1,9 @@
 # === INIZIO FILE xml_generator.py ===
 """
-xml_generator.py - VERSIONE CERTIFICATA AdE / TEAMSYSTEM ECONS / CONSPAY
-Supporta fatture italiane (invariate), fatture estere e fatture con acconto (CONSPAY).
+xml_generator.py - VERSIONE CERTIFICATA AdE / TEAMSYSTEM ECONS / CONSPAY (v1.2.2)
+- Radice conforme TeamSystem ECONS (<p:FatturaElettronica>): risolve errore ERR01871
+- Nessuna natura IVA inventata se il campo è vuoto
+- Compatibilità totale con Agenzia delle Entrate e TeamSystem CONSPAY
 """
 
 from datetime import datetime
@@ -92,6 +94,10 @@ def _norm_natura(val, ced_paese: str) -> str:
     if not n or n == "NONE":
         return ""
 
+    # Se fornitore estero, protegge dai codici domestici di reverse charge (es. N6.5)
+    if ced_paese != "IT" and n.startswith("N6.") and n != "N6.9":
+        n = "N3.2" if ced_paese in EU_COUNTRIES else "N2.2"
+
     if n in VALID_NATURA:
         return n
     if n == "N3":
@@ -153,6 +159,9 @@ def genera_xml_teamsystem(data=None) -> str:
     else:
         ced_piva = "09087751211"
 
+    ced_cf_raw = str(data.get("cedente_cf") or "").strip().upper()
+    ced_cf = re.sub(r"[^A-Za-z0-9]", "", ced_cf_raw)[:16] if (ced_paese == "IT" and ced_cf_raw) else ""
+
     ced_cap_orig = str(data.get("cedente_cap") or data.get("fornitore_cap") or "").strip()
     ced_via_raw = str(
         data.get("cedente_indirizzo")
@@ -170,6 +179,9 @@ def genera_xml_teamsystem(data=None) -> str:
         or ("Estero" if ced_paese != "IT" else "Massa Lubrense"),
         max_len=60,
     )
+    ced_prov_raw = str(data.get("cedente_provincia") or "").strip().upper()[:2]
+    ced_prov = ced_prov_raw if (ced_paese == "IT" and ced_prov_raw) else ""
+    regime_fiscale = str(data.get("regime_fiscale") or ("RF01" if ced_paese == "IT" else "RF18"))
 
     # 2. CESSIONARIO / COMMITTENTE
     cess_paese = _norm_paese_sdi(
@@ -178,7 +190,7 @@ def genera_xml_teamsystem(data=None) -> str:
     cess_nome = _pulisci_testo_econs(
         data.get("cessionario_denominazione")
         or data.get("cliente_nome")
-        or "CASAZEN s.r.l.",
+        or "CLIENTE STUDIO",
         max_len=80,
     )
 
@@ -193,6 +205,9 @@ def genera_xml_teamsystem(data=None) -> str:
         cess_piva_clean = cess_piva_clean[2:]
     cess_piva = cess_piva_clean[:28] if cess_piva_clean else "09847131217"
 
+    cess_cf_raw = str(data.get("cessionario_cf") or "").strip().upper()
+    cess_cf = re.sub(r"[^A-Za-z0-9]", "", cess_cf_raw)[:16] if (cess_cf_raw and cess_cf_raw != cess_piva) else ""
+
     cess_cap_orig = str(data.get("cessionario_cap") or data.get("cliente_cap") or "80141").strip()
     cess_via = _pulisci_testo_econs(
         data.get("cessionario_indirizzo")
@@ -205,6 +220,8 @@ def genera_xml_teamsystem(data=None) -> str:
         data.get("cessionario_comune") or data.get("cliente_comune") or "Napoli",
         max_len=60,
     )
+    cess_prov_raw = str(data.get("cessionario_provincia") or "NA").strip().upper()[:2]
+    cess_prov = cess_prov_raw if (cess_paese == "IT" and cess_prov_raw) else ""
 
     # 3. TRASMITTENTE (Risolve errore SdI 00300)
     if "09847131217" in (ced_piva, cess_piva) or ced_paese != "IT" or not ced_piva:
@@ -214,11 +231,13 @@ def genera_xml_teamsystem(data=None) -> str:
         id_trasm_codice = ced_piva
         id_trasm_paese = ced_paese
 
+    cod_dest = str(data.get("codice_destinatario") or "0000000").strip()[:7] or "0000000"
+
     # 4. DATI GENERALI DOCUMENTO
     num_doc_raw = str(data.get("numero_documento") or data.get("numero") or "1").strip()
     num_doc_token = num_doc_raw.split()[0] if num_doc_raw else "1"
     num_doc = _pulisci_testo_econs(num_doc_token, default="1", max_len=20)
-    prog_invio = re.sub(r"[^A-Za-z0-9]", "", num_doc_token)[-5:].zfill(5)
+    prog_invio = str(data.get("progressivo_invio") or re.sub(r"[^A-Za-z0-9]", "", num_doc_token)[-5:].zfill(5))[:5]
 
     data_doc_raw = str(
         data.get("data_documento")
@@ -229,7 +248,7 @@ def genera_xml_teamsystem(data=None) -> str:
 
     tipo_doc = _norm_tipo_documento(data.get("tipo_documento"))
     descrizione = _pulisci_testo_econs(
-        data.get("descrizione") or "Prestazione di servizi / Beni",
+        data.get("descrizione") or f"Prestazione di servizi / Merci doc. n. {num_doc}",
         max_len=1000,
     )
 
@@ -275,11 +294,7 @@ def genera_xml_teamsystem(data=None) -> str:
     except (ValueError, TypeError):
         tot_input = 0.0
 
-    if tot_input > 0 and abs(tot_input - totale_lordo) <= 0.02:
-        totale = tot_input
-    else:
-        totale = totale_lordo
-
+    totale = tot_input if (tot_input > 0 and abs(tot_input - totale_lordo) <= 0.02) else totale_lordo
     netto_a_pagare = round(max(0.0, totale - ritenuta - acconto), 2)
 
     # 6. CONSPAY TEAMSYSTEM
@@ -293,10 +308,10 @@ def genera_xml_teamsystem(data=None) -> str:
         data.get("modalita_pagamento") or data.get("metodo_pagamento")
     )
 
-    # 7. SCHEMA AD ALBERO ECONS / SDI (RADICE SENZA PREFISSO p:)
+    # 7. SCHEMA XML v1.2.2 CONFORME TEAMSYSTEM ECONS (RADICE p:FatturaElettronica PREVIENE ERR01871)
     xml_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
-        '<FatturaElettronica xmlns="http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2" versione="FPR12">',
+        '<p:FatturaElettronica xmlns:p="http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2" versione="FPR12">',
         "  <FatturaElettronicaHeader>",
         "    <DatiTrasmissione>",
         "      <IdTrasmittente>",
@@ -305,7 +320,7 @@ def genera_xml_teamsystem(data=None) -> str:
         "      </IdTrasmittente>",
         f"      <ProgressivoInvio>{prog_invio}</ProgressivoInvio>",
         "      <FormatoTrasmissione>FPR12</FormatoTrasmissione>",
-        "      <CodiceDestinatario>0000000</CodiceDestinatario>",
+        f"      <CodiceDestinatario>{cod_dest}</CodiceDestinatario>",
         "    </DatiTrasmissione>",
         "    <CedentePrestatore>",
         "      <DatiAnagrafici>",
@@ -313,15 +328,27 @@ def genera_xml_teamsystem(data=None) -> str:
         f"          <IdPaese>{ced_paese}</IdPaese>",
         f"          <IdCodice>{ced_piva}</IdCodice>",
         "        </IdFiscaleIVA>",
+    ]
+
+    if ced_cf:
+        xml_lines.append(f"        <CodiceFiscale>{ced_cf}</CodiceFiscale>")
+
+    xml_lines.extend([
         "        <Anagrafica>",
         f"          <Denominazione>{ced_nome}</Denominazione>",
         "        </Anagrafica>",
-        f"        <RegimeFiscale>{'RF01' if ced_paese == 'IT' else 'RF18'}</RegimeFiscale>",
+        f"        <RegimeFiscale>{regime_fiscale}</RegimeFiscale>",
         "      </DatiAnagrafici>",
         "      <Sede>",
         f"        <Indirizzo>{ced_via}</Indirizzo>",
         f"        <CAP>{ced_cap}</CAP>",
         f"        <Comune>{ced_com}</Comune>",
+    ])
+
+    if ced_prov:
+        xml_lines.append(f"        <Provincia>{ced_prov}</Provincia>")
+
+    xml_lines.extend([
         f"        <Nazione>{ced_paese}</Nazione>",
         "      </Sede>",
         "    </CedentePrestatore>",
@@ -331,6 +358,12 @@ def genera_xml_teamsystem(data=None) -> str:
         f"          <IdPaese>{cess_paese}</IdPaese>",
         f"          <IdCodice>{cess_piva}</IdCodice>",
         "        </IdFiscaleIVA>",
+    ])
+
+    if cess_cf:
+        xml_lines.append(f"        <CodiceFiscale>{cess_cf}</CodiceFiscale>")
+
+    xml_lines.extend([
         "        <Anagrafica>",
         f"          <Denominazione>{cess_nome}</Denominazione>",
         "        </Anagrafica>",
@@ -339,6 +372,12 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <Indirizzo>{cess_via}</Indirizzo>",
         f"        <CAP>{cess_cap}</CAP>",
         f"        <Comune>{cess_com}</Comune>",
+    ])
+
+    if cess_prov:
+        xml_lines.append(f"        <Provincia>{cess_prov}</Provincia>")
+
+    xml_lines.extend([
         f"        <Nazione>{cess_paese}</Nazione>",
         "      </Sede>",
         "    </CessionarioCommittente>",
@@ -350,7 +389,7 @@ def genera_xml_teamsystem(data=None) -> str:
         "        <Divisa>EUR</Divisa>",
         f"        <Data>{data_doc}</Data>",
         f"        <Numero>{num_doc}</Numero>",
-    ]
+    ])
 
     if ritenuta > 0:
         xml_lines.extend([
@@ -375,7 +414,7 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <AliquotaIVA>{aliquota:.2f}</AliquotaIVA>",
     ])
 
-    # 8. GESTIONE NATURA IVA: SE IL CAMPO È VUOTO, NON SCRIVE ALCUNA NATURA
+    # Natura inserita SOLO se aliquota è 0 E il campo natura è stato effettivamente compilato
     nat_val = _norm_natura(data.get("natura"), ced_paese)
     if aliquota == 0.0 and nat_val:
         xml_lines.append(f"        <Natura>{nat_val}</Natura>")
@@ -420,7 +459,7 @@ def genera_xml_teamsystem(data=None) -> str:
         "      </DettaglioPagamento>",
         "    </DatiPagamento>",
         "  </FatturaElettronicaBody>",
-        "</FatturaElettronica>",
+        "</p:FatturaElettronica>",
     ])
 
     return "\n".join(xml_lines)
