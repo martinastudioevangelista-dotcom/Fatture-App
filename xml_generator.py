@@ -1,13 +1,12 @@
 # === INIZIO FILE xml_generator.py ===
 """
-xml_generator.py - STANDARD UFFICIALE FATTURAPA v1.2 / TEAMSYSTEM eCons
-Conforme alle specifiche tecniche dell'Agenzia delle Entrate (FPR12).
-
-REGOLE OBBLIGATORIE:
-1. IdTrasmittente: sempre IT 09291971217.
-2. AliquotaIVA == 0.00: tag <Natura> SEMPRE presente sia in DettaglioLinee sia in DatiRiepilogo.
-3. AliquotaIVA > 0.00: tag <Natura> ASSENTE.
-4. Nomi file: IT<IdCodiceCedente>_<Progressivo>.xml senza spazi.
+xml_generator.py - STANDARD UFFICIALE FATTURAPA v1.2 (FPR12) / TEAMSYSTEM eCons
+REGOLE RIGOROSE:
+1. IdTrasmittente SEMPRE IT 09291971217.
+2. NESSUN fallback automatico o placeholder per <Natura> (vietati N2.2/N3.2 di default, "0", "N0", "ND", "N/A", tag vuoti).
+3. AliquotaIVA > 0.00: <Natura> OMESSO sia in <DettaglioLinee> che in <DatiRiepilogo>.
+4. AliquotaIVA == 0.00: <Natura> OBBLIGATORIA (anti-errore 00400/00429). Se mancante/non valida, BLOCCA la generazione.
+5. Encoding UTF-8 senza BOM e nomi file puliti senza spazi prima di .xml.
 """
 
 from datetime import datetime
@@ -36,6 +35,15 @@ VALID_NATURA = {
     "N4", "N5", "N6.1", "N6.2", "N6.3", "N6.4", "N6.5", "N6.6", "N6.7",
     "N6.8", "N6.9", "N7",
 }
+
+INVALID_NATURA_PLACEHOLDERS = {
+    "", "0", "0.0", "0.00", "0,00", "N0", "ND", "N/D", "N/A", "NA", "NONE", "NULL", "-"
+}
+
+
+class NaturaIVAMancanteError(ValueError):
+    """Eccezione bloccante sollevata quando AliquotaIVA == 0.00 senza una Natura IVA valida."""
+    pass
 
 
 def _pulisci_testo(val, default="", max_len: int = None) -> str:
@@ -103,32 +111,22 @@ def _is_aliquota_zero(val) -> bool:
         return False
 
 
-def _risolvi_natura_obbligatoria(val, ced_paese: str, tipo_doc: str = "TD01") -> str:
-    """Garantisce che a fronte di aliquota 0.00 sia sempre restituito un codice Natura valido."""
-    n = str(val or "").strip().upper()
-    if ced_paese != "IT" and n.startswith("N6.") and n != "N6.9":
-        n = "N3.2" if ced_paese in EU_COUNTRIES else "N2.2"
-
-    if n in VALID_NATURA:
-        return n
-    if n == "N3":
-        return "N3.2"
-    if n == "N2":
-        return "N2.2"
-    if n == "N6":
-        return "N6.9"
-
-    if tipo_doc == "TD17":
-        return "N2.2"
-    if tipo_doc == "TD18" or (ced_paese in EU_COUNTRIES and ced_paese != "IT"):
-        return "N3.2"
-    if ced_paese != "IT":
-        return "N2.2"
-    return "N2.2"
+def _valida_natura_stretta(val) -> str:
+    """
+    Valida in modo rigoroso il codice Natura IVA.
+    - Rifiuta valori vuoti, None, '0', 'N0', 'ND', 'N/A' e qualsiasi valore fuori dalla tabella AdE.
+    - NON applica MAI alcun default automatico (nessun N2.2 / N3.2 inventato).
+    """
+    if val is None:
+        return ""
+    n = str(val).strip().upper()
+    if n in INVALID_NATURA_PLACEHOLDERS:
+        return ""
+    return n if n in VALID_NATURA else ""
 
 
 def genera_nome_file_sdi(data: dict = None, progressivo: str = "00001") -> str:
-    """Genera il nome file pulito secondo lo standard IT<IdCodice>_<Progressivo>.xml senza spazi."""
+    """Genera nomi file puliti senza spazi prima dell'estensione .xml (es. IT60751602285_00001.xml)."""
     if not isinstance(data, dict):
         data = {}
 
@@ -152,7 +150,7 @@ def genera_nome_file_sdi(data: dict = None, progressivo: str = "00001") -> str:
     num_raw = str(data.get("numero_documento") or data.get("numero") or progressivo).strip()
     prog_clean = re.sub(r"[^A-Za-z0-9]", "", num_raw)[-5:].zfill(5)
 
-    return f"IT{piva_clean}_{prog_clean}.xml".strip()
+    return f"IT{piva_clean}_{prog_clean}.xml".replace(" ", "")
 
 
 def genera_xml_teamsystem(data=None) -> str:
@@ -188,6 +186,9 @@ def genera_xml_teamsystem(data=None) -> str:
     else:
         ced_piva = "09087751211"
 
+    ced_cf_raw = str(data.get("cedente_cf") or "").strip().upper()
+    ced_cf = re.sub(r"[^A-Za-z0-9]", "", ced_cf_raw)[:16] if (ced_paese == "IT" and ced_cf_raw) else ""
+
     ced_cap_orig = str(data.get("cedente_cap") or data.get("fornitore_cap") or "").strip()
     ced_via_raw = str(
         data.get("cedente_indirizzo")
@@ -206,9 +207,11 @@ def genera_xml_teamsystem(data=None) -> str:
         or ("Estero" if ced_paese != "IT" else "Roma"),
         max_len=60,
     )
+    ced_prov_raw = str(data.get("cedente_provincia") or "").strip().upper()[:2]
+    ced_prov = ced_prov_raw if (ced_paese == "IT" and ced_prov_raw) else ""
     regime_fiscale = str(data.get("regime_fiscale") or ("RF01" if ced_paese == "IT" else "RF18"))
 
-    # 2. CESSIONARIO / COMMITTENTE (Cliente)
+    # 2. CESSIONARIO / COMMITTENTE (Cliente Studio)
     cess_paese = _norm_paese(
         data.get("cessionario_paese") or data.get("cliente_nazione") or "IT", "IT"
     )
@@ -250,8 +253,8 @@ def genera_xml_teamsystem(data=None) -> str:
         data.get("cessionario_comune") or data.get("cliente_comune") or "Roma",
         max_len=60,
     )
-    cess_prov_raw = str(data.get("cessionario_provincia") or "RM").strip().upper()[:2]
-    cess_prov = cess_prov_raw if (cess_paese == "IT" and cess_prov_raw) else "RM"
+    cess_prov_raw = str(data.get("cessionario_provincia") or "").strip().upper()[:2]
+    cess_prov = cess_prov_raw if (cess_paese == "IT" and cess_prov_raw) else ""
 
     cod_dest = str(data.get("codice_destinatario") or "0000000").strip()[:7] or "0000000"
 
@@ -259,7 +262,9 @@ def genera_xml_teamsystem(data=None) -> str:
     num_doc_raw = str(data.get("numero_documento") or data.get("numero") or "1").strip()
     num_doc_token = num_doc_raw.split()[0] if num_doc_raw else "1"
     num_doc = _pulisci_testo(num_doc_token, default="1", max_len=20)
-    prog_invio = str(data.get("progressivo_invio") or re.sub(r"[^A-Za-z0-9]", "", num_doc_token)[-5:].zfill(5))[:5]
+    prog_invio = str(
+        data.get("progressivo_invio") or re.sub(r"[^A-Za-z0-9]", "", num_doc_token)[-5:].zfill(5)
+    )[:5]
 
     data_doc_raw = str(
         data.get("data_documento")
@@ -274,7 +279,7 @@ def genera_xml_teamsystem(data=None) -> str:
         max_len=1000,
     )
 
-    # 4. QUADRATURA CONTABILE
+    # 4. QUADRATURA CONTABILE E VALIDAZIONE BLOCCANTE NATURA IVA
     try:
         imponibile = round(float(data.get("imponibile", 0.0) or 0.0), 2)
     except (ValueError, TypeError):
@@ -286,6 +291,16 @@ def genera_xml_teamsystem(data=None) -> str:
     if is_iva_zero:
         aliquota = 0.00
         imposta = 0.00
+        # VALIDAZIONE RIGOROSA: nessun fallback automatico!
+        nat_val = _valida_natura_stretta(data.get("natura"))
+        if not nat_val:
+            val_input = data.get("natura")
+            dettaglio_val = f"valore ricevuto: '{val_input}'" if val_input not in (None, "") else "campo vuoto"
+            raise NaturaIVAMancanteError(
+                f"Esportazione XML bloccata (controlli AdE 00400 / 00429): "
+                f"Aliquota IVA pari a 0.00% ma la Natura IVA non è valida ({dettaglio_val}). "
+                f"Seleziona esplicitamente il codice Natura IVA corretto (es. N2.1, N2.2, N3.1, N3.2, N4, N5, N6.x)."
+            )
     else:
         try:
             aliquota = round(float(22.0 if aliq_raw is None else str(aliq_raw).replace(",", ".")), 2)
@@ -297,6 +312,18 @@ def genera_xml_teamsystem(data=None) -> str:
             imposta_in = 0.0
         imposta_attesa = round((imponibile * aliquota) / 100.0, 2)
         imposta = imposta_attesa if (imposta_in == 0.0 or abs(imposta_in - imposta_attesa) > 0.02) else round(imposta_in, 2)
+        # Se AliquotaIVA > 0, Natura deve essere SEMPRE omessa
+        nat_val = ""
+
+    try:
+        ritenuta = round(float(data.get("ritenuta", 0.0) or 0.0), 2)
+    except (ValueError, TypeError):
+        ritenuta = 0.0
+
+    try:
+        acconto = round(float(data.get("acconto", 0.0) or 0.0), 2)
+    except (ValueError, TypeError):
+        acconto = 0.0
 
     totale_lordo = round(imponibile + imposta, 2)
     try:
@@ -305,13 +332,18 @@ def genera_xml_teamsystem(data=None) -> str:
         tot_input = 0.0
 
     totale = tot_input if (tot_input > 0 and abs(tot_input - totale_lordo) <= 0.02) else totale_lordo
+    netto_a_pagare = round(max(0.0, totale - ritenuta - acconto), 2)
 
     # 5. CONSPAY E PAGAMENTO
+    iban_raw = str(data.get("iban") or "")
+    iban_clean = re.sub(r"[^A-Za-z0-9]", "", iban_raw).upper()
+    iban_valido = bool(re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", iban_clean))
+
     data_scad_raw = str(data.get("data_scadenza") or data.get("scadenza") or data_doc).strip()[:10]
     data_scad = data_scad_raw if re.fullmatch(r"\d{4}-\d{2}-\d{2}", data_scad_raw) else data_doc
     metodo_pag = _norm_modalita_pagamento(data.get("modalita_pagamento") or data.get("metodo_pagamento"))
 
-    # 6. COMPOSIZIONE XML FATTURAPA SECONDO SCHEMA UFFICIALE
+    # 6. COMPOSIZIONE XML FATTURAPA v1.2 (UTF-8 SENZA BOM, RADICE eCons)
     xml_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<p:FatturaElettronica xmlns:p="http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2" versione="FPR12">',
@@ -331,6 +363,12 @@ def genera_xml_teamsystem(data=None) -> str:
         f"          <IdPaese>{ced_paese}</IdPaese>",
         f"          <IdCodice>{ced_piva}</IdCodice>",
         "        </IdFiscaleIVA>",
+    ]
+
+    if ced_cf:
+        xml_lines.append(f"        <CodiceFiscale>{ced_cf}</CodiceFiscale>")
+
+    xml_lines.extend([
         "        <Anagrafica>",
         f"          <Denominazione>{ced_nome}</Denominazione>",
         "        </Anagrafica>",
@@ -340,12 +378,18 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <Indirizzo>{ced_via}</Indirizzo>",
         f"        <CAP>{ced_cap}</CAP>",
         f"        <Comune>{ced_com}</Comune>",
+    ])
+
+    if ced_prov:
+        xml_lines.append(f"        <Provincia>{ced_prov}</Provincia>")
+
+    xml_lines.extend([
         f"        <Nazione>{ced_paese}</Nazione>",
         "      </Sede>",
         "    </CedentePrestatore>",
         "    <CessionarioCommittente>",
         "      <DatiAnagrafici>",
-    ]
+    ])
 
     if cess_piva:
         xml_lines.extend([
@@ -367,7 +411,12 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <Indirizzo>{cess_via}</Indirizzo>",
         f"        <CAP>{cess_cap}</CAP>",
         f"        <Comune>{cess_com}</Comune>",
-        f"        <Provincia>{cess_prov}</Provincia>",
+    ])
+
+    if cess_prov:
+        xml_lines.append(f"        <Provincia>{cess_prov}</Provincia>")
+
+    xml_lines.extend([
         f"        <Nazione>{cess_paese}</Nazione>",
         "      </Sede>",
         "    </CessionarioCommittente>",
@@ -379,6 +428,19 @@ def genera_xml_teamsystem(data=None) -> str:
         "        <Divisa>EUR</Divisa>",
         f"        <Data>{data_doc}</Data>",
         f"        <Numero>{num_doc}</Numero>",
+    ])
+
+    if ritenuta > 0:
+        xml_lines.extend([
+            "        <DatiRitenuta>",
+            "          <TipoRitenuta>RT01</TipoRitenuta>",
+            f"          <ImportoRitenuta>{ritenuta:.2f}</ImportoRitenuta>",
+            "          <AliquotaRitenuta>20.00</AliquotaRitenuta>",
+            "          <CausalePagamento>A</CausalePagamento>",
+            "        </DatiRitenuta>",
+        ])
+
+    xml_lines.extend([
         f"        <ImportoTotaleDocumento>{totale:.2f}</ImportoTotaleDocumento>",
         "      </DatiGeneraliDocumento>",
         "    </DatiGenerali>",
@@ -391,9 +453,8 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <AliquotaIVA>{aliquota:.2f}</AliquotaIVA>",
     ])
 
-    # RISOLUZIONE ERRORE SdI 00400: Se aliquota zero, <Natura> è OBBLIGATORIO su DettaglioLinee
-    if is_iva_zero:
-        nat_val = _risolvi_natura_obbligatoria(data.get("natura"), ced_paese, tipo_doc)
+    # <Natura> inserita in <DettaglioLinee> SOLO se AliquotaIVA == 0.00 (già validata sopra)
+    if is_iva_zero and nat_val:
         xml_lines.append(f"        <Natura>{nat_val}</Natura>")
 
     xml_lines.extend([
@@ -402,8 +463,8 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <AliquotaIVA>{aliquota:.2f}</AliquotaIVA>",
     ])
 
-    # RISOLUZIONE ERRORE SdI 00429: Se aliquota zero, <Natura> è OBBLIGATORIO su DatiRiepilogo
-    if is_iva_zero:
+    # <Natura> allineata in <DatiRiepilogo> SOLO se AliquotaIVA == 0.00
+    if is_iva_zero and nat_val:
         xml_lines.append(f"        <Natura>{nat_val}</Natura>")
 
     xml_lines.extend([
@@ -416,24 +477,20 @@ def genera_xml_teamsystem(data=None) -> str:
         "      <DettaglioPagamento>",
         f"        <ModalitaPagamento>{metodo_pag}</ModalitaPagamento>",
         f"        <DataScadenzaPagamento>{data_scad}</DataScadenzaPagamento>",
-        f"        <ImportoPagamento>{totale:.2f}</ImportoPagamento>",
+        f"        <ImportoPagamento>{netto_a_pagare:.2f}</ImportoPagamento>",
+    ])
+
+    if iban_valido:
+        xml_lines.append(f"        <IBAN>{iban_clean}</IBAN>")
+
+    xml_lines.extend([
         "      </DettaglioPagamento>",
         "    </DatiPagamento>",
         "  </FatturaElettronicaBody>",
         "</p:FatturaElettronica>",
     ])
 
-    risultato_xml = "\n".join(xml_lines)
-
-    # BLINDATURA DI SICUREZZA FINALE (Zero-Fault Check per 00400 / 00429)
-    if "<AliquotaIVA>0.00</AliquotaIVA>" in risultato_xml and "<Natura>" not in risultato_xml:
-        nat_fallback = _risolvi_natura_obbligatoria("", ced_paese, tipo_doc)
-        risultato_xml = risultato_xml.replace(
-            "<AliquotaIVA>0.00</AliquotaIVA>",
-            f"<AliquotaIVA>0.00</AliquotaIVA>\n        <Natura>{nat_fallback}</Natura>"
-        )
-
-    return risultato_xml
+    return "\n".join(xml_lines)
 
 
 generate_sdi_xml = genera_xml_teamsystem
