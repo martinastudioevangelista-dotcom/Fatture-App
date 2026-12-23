@@ -1,7 +1,8 @@
 # === INIZIO FILE app.py ===
-# app.py - AI Invoice to SdI/TeamSystem CONSPAY (v3.9 Progressivo Fornitore Cloud Drive & Locale)
+# app.py - AI Invoice to SdI/TeamSystem CONSPAY (v3.9 - Protezione Crash Natura IVA)
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+import importlib
 import io
 import os
 import re
@@ -10,6 +11,14 @@ import zipfile
 import google.generativeai as genai
 import pandas as pd
 import streamlit as st
+
+import xml_generator
+importlib.reload(xml_generator)
+from xml_generator import VALID_NATURA, genera_xml_teamsystem
+
+import extractor
+importlib.reload(extractor)
+from extractor import estrai_dati_fattura
 
 st.set_page_config(
     page_title="AI Invoice to SdI | TeamSystem CONSPAY",
@@ -21,10 +30,37 @@ st.set_page_config(
 _PROG_LOCK = threading.Lock()
 _SESSION_SUPPLIER_PROG = {}
 
+OPZIONI_NATURA_ADE = [
+    "",
+    "N1 - Escluse ex art. 15",
+    "N2.1 - Non soggette ad IVA artt. da 7 a 7-septies",
+    "N2.2 - Non soggette - altri casi",
+    "N3.1 - Non imponibili - esportazioni",
+    "N3.2 - Non imponibili - cessioni intracomunitarie",
+    "N3.3 - Non imponibili - cessioni verso San Marino",
+    "N3.4 - Non imponibili - operazioni assimilate alle esportazioni",
+    "N3.5 - Non imponibili - a seguito di dichiarazioni d'intento",
+    "N3.6 - Non imponibili - altre operazioni",
+    "N4 - Esenti",
+    "N5 - Regime del margine / IVA non esposta in fattura",
+    "N6.1 - Inversione contabile - cessione di rottami",
+    "N6.2 - Inversione contabile - cessione di oro e argento",
+    "N6.3 - Inversione contabile - subappalto nel settore edile",
+    "N6.4 - Inversione contabile - cessione di fabbricati",
+    "N6.5 - Inversione contabile - cessione di telefoni cellulari",
+    "N6.6 - Inversione contabile - cessione di prodotti elettronici",
+    "N6.7 - Inversione contabile - prestazioni comparto edile",
+    "N6.8 - Inversione contabile - operazioni settore energetico",
+    "N6.9 - Inversione contabile - altri casi",
+    "N7 - IVA assolta in altro stato UE",
+]
+
+CODICI_NATURA_ORDINATI = [""] + [opt.split(" - ")[0] for opt in OPZIONI_NATURA_ADE[1:]]
+
 def valida_partita_iva(piva: str, paese: str = "IT") -> bool:
     p = str(piva).strip().upper()
     if paese == "IT":
-        if len(p) != 11 or not p.isdigit(): 
+        if len(p) != 11 or not p.isdigit():
             return False
         s = sum(int(p[i]) if i % 2 == 0 else ((int(p[i]) * 2) - 9 if int(p[i]) * 2 > 9 else int(p[i]) * 2) for i in range(10))
         return ((10 - (s % 10)) % 10) == int(p[10])
@@ -50,7 +86,7 @@ def _pulisci_identificativo_fornitore(piva_raw: str) -> str:
     s = re.sub(r"[^A-Za-z0-9]", "", str(piva_raw or "")).upper()
     if s.startswith("IT") and len(s) == 13 and s[2:].isdigit():
         s = s[2:]
-    return s if s else "00000000000"
+    return s if s else "09291971217"
 
 def _trova_ultimo_progressivo_disco(root_dir: str, id_fornitore: str) -> int:
     if not root_dir:
@@ -119,20 +155,9 @@ def ottieni_prossimo_progressivo_fornitore(id_fornitore: str, root_dir: str = No
         return _SESSION_SUPPLIER_PROG[id_clean]
 
 try:
-    from extractor import estrai_dati_fattura
-except SyntaxError as e:
-    st.error(f"❌ Errore sintassi in extractor.py (riga {e.lineno}): {e.text}")
-    st.stop()
-except BaseException as e:
-    st.error(f"❌ Errore in extractor.py: {e}")
-    st.stop()
-
-try:
     from xml_reader import leggi_xml_fattura
 except Exception:
     def leggi_xml_fattura(*args, **kwargs): return None, "", "", "xml_reader non trovato"
-
-from xml_generator import genera_xml_teamsystem
 
 for k in ["invoice_cache", "batch_order"]:
     if k not in st.session_state:
@@ -146,7 +171,6 @@ default_folder_secret = str(
 
 with st.sidebar:
     st.title("⚙️ Impostazioni")
-    
     secret_key = str(secrets_dict.get("GEMINI_API_KEY", "") or os.environ.get("GEMINI_API_KEY", "")).strip()
     api_key_input = st.text_input("Google Gemini API Key", value=secret_key, type="password")
 
@@ -174,7 +198,6 @@ with st.sidebar:
         except Exception:
             pass
 
-    # TEST MODELLO AGGIORNATO (Priorità a gemini-3.5-flash-lite)
     if st.button("🔍 Testa Connessione Chiave Google", use_container_width=True):
         if not api_key_input:
             st.error("Inserisci prima la chiave!")
@@ -190,7 +213,6 @@ with st.sidebar:
                             if "embedding" not in nome_c.lower() and "aqa" not in nome_c.lower():
                                 modelli_trovati.append(nome_c)
 
-                    # Priorità assoluta al nuovo gemini-3.5-flash-lite suggerito da Google
                     def priorita_modello(nome):
                         nl = nome.lower()
                         if "3.5-flash-lite" in nl: return 0
@@ -201,7 +223,6 @@ with st.sidebar:
                         return 10
 
                     modelli_trovati.sort(key=priorita_modello)
-
                     connesso = False
                     ultimo_err = ""
                     for m_cand in modelli_trovati:
@@ -219,7 +240,6 @@ with st.sidebar:
 
                     if not connesso:
                         st.error(f"❌ Nessun modello ha risposto: {ultimo_err}")
-
                 except Exception as ex_t:
                     st.error(f"❌ Risposta Google: {ex_t}")
 
@@ -249,7 +269,7 @@ with st.sidebar:
     salva_anche_pdf = st.checkbox("Salva anche il PDF originale nel mese", value=False)
 
 st.title("🧾 AI Invoice to SdI / TeamSystem CONSPAY")
-st.caption("Fatturazione FPR12 v1.2.2 - Supporto Ordini Amazon, Fatture Italiane ed Estere.")
+st.caption("Fatturazione FPR12 v1.2 - IdTrasmittente IT09291971217 - Validazione Natura IVA.")
 
 def genera_payload_e_xml(dati_dict, cod_dest_val, prog_idx=1):
     ced_p = dati_dict.get("cedente_paese", "IT") or "IT"
@@ -257,10 +277,15 @@ def genera_payload_e_xml(dati_dict, cod_dest_val, prog_idx=1):
     aliq = float(dati_dict.get("aliquota_prevalente", 22.0 if ced_p == "IT" else 0.0))
     imp = float(dati_dict.get("imponibile", 0.0))
     iva = float(dati_dict.get("imposta", 0.0))
-    nat = str(dati_dict.get("natura", "N3.2" if (ced_p != "IT" and aliq == 0.0) else ""))
+
+    nat = str(dati_dict.get("natura") or "").strip().upper()
+    if aliq > 0.0:
+        nat = ""
 
     ced_piva_val = str(dati_dict.get("cedente_piva") or dati_dict.get("fornitore_piva") or "").strip()
     id_fornitore = _pulisci_identificativo_fornitore(ced_piva_val)
+    if ced_p != "IT" and id_fornitore.startswith(ced_p) and len(id_fornitore) > 4:
+        id_fornitore = id_fornitore[len(ced_p):]
     prog_5 = f"{prog_idx:05d}"
 
     payload = {
@@ -296,21 +321,29 @@ def genera_payload_e_xml(dati_dict, cod_dest_val, prog_idx=1):
         "iban": dati_dict.get("iban", ""),
         "data_scadenza": dati_dict.get("data_scadenza", dati_dict.get("data_documento")),
         "modalita_pagamento": dati_dict.get("modalita_pagamento", "MP05"),
-        "riepilogo_iva": [{"aliquota": aliq, "imponibile": imp, "imposta": iva, "natura": nat.strip().upper()}],
+        "riepilogo_iva": [{"aliquota": aliq, "imponibile": imp, "imposta": iva, "natura": nat}],
         "linee": [{
             "descrizione": f"Merci/Servizi doc. n. {dati_dict.get('numero_documento', '1')}",
             "prezzo_totale": imp,
             "aliquota": aliq,
-            "natura": nat.strip().upper() if aliq == 0.0 else ""
+            "natura": nat
         }]
     }
-    xml_str = genera_xml_teamsystem(payload)
-    nome_file = f"IT{id_fornitore}_{prog_5}.xml"
+    nome_file = f"IT{id_fornitore}_{prog_5}.xml".replace(" ", "")
+
+    # Protezione anti-crash: genera l'XML se la Natura è valida, altrimenti restituisce stringa vuota
+    try:
+        xml_str = genera_xml_teamsystem(payload)
+    except Exception:
+        xml_str = ""
+
     return xml_str, nome_file, payload
 
 def archivia_singolo_item(item):
     if not ARCHIVIO_OK:
         return False, f"Modulo archivio.py non disponibile: {ARCHIVIO_ERR}", False
+    if not item.get("xml_content"):
+        return False, "XML bloccato: seleziona la Natura IVA prima di archiviare.", False
     d = item["invoice_data"]
     cli_nome = d.get("cessionario_denominazione") or "CLIENTE"
     cli_piva = d.get("cessionario_piva") or d.get("cessionario_cf") or ""
@@ -364,6 +397,9 @@ def _elabora_singolo_job(job, api_key_val, cod_dest_val, path_archivio_locale, m
     ok_init, errs_init = valida_quadratura_fiscale(
         payload_init["riepilogo_iva"], payload_init["totale_documento"], ritenuta=payload_init["ritenuta"]
     )
+    if not xml_str_init:
+        errs_init.insert(0, "Aliquota IVA pari a 0.00%: seleziona la Natura IVA corretta per sbloccare l'XML.")
+
     ced_paese_i = str(dati.get("cedente_paese") or "IT")
     if ced_piva_raw and not valida_partita_iva(ced_piva_raw, ced_paese_i):
         errs_init.append(f"P.IVA Fornitore '{ced_piva_raw}' ({ced_paese_i}) da verificare.")
@@ -380,7 +416,7 @@ def _elabora_singolo_job(job, api_key_val, cod_dest_val, path_archivio_locale, m
         "errore_ai": err_ai,
         "xml_content": xml_str_init,
         "xml_filename": nome_xml_init,
-        "validation_report": (ok_init and len(errs_init) == 0, errs_init),
+        "validation_report": (ok_init and len(errs_init) == 0 and bool(xml_str_init), errs_init),
         "xml_aggiornato": False,
     }
 
@@ -389,11 +425,14 @@ def render_scheda_fattura(item):
     idx = item["idx"]
     inv = item["invoice_data"]
     prog_num = item.get("prog_fornitore", idx)
+    bloccato_natura = not bool(item.get("xml_content"))
 
     if item.get("motore_usato"):
         st.caption(f"⚙️ Motore utilizzato: **{item['motore_usato']}** | Progressivo Fornitore: **{prog_num:05d}**")
     if item.get("errore_ai"):
         st.warning(f"{item['errore_ai']}")
+    if bloccato_natura:
+        st.error("⛔ **AZIONE RICHIESTA:** L'aliquota è 0.00% ma la Natura IVA non è stata ancora selezionata. Scegli la Natura IVA dal menu sottostante e clicca su **'💾 Aggiorna Modifiche e Rigenera XML'**.")
 
     st.markdown("#### 🔍 Soggetti Estratti")
     df_rep = pd.DataFrame([
@@ -429,8 +468,16 @@ def render_scheda_fattura(item):
         cd1, cd2, cd3, cd4 = st.columns(4)
         with cd1:
             tipo_doc_default = str(inv.get("tipo_documento") or "TD01")
-            opzioni_td = ["TD01 - Fattura Ordinaria", "TD17 - Autofattura Estero (Invio SdI)", "TD04 - Nota di Credito", "TD24 - Fattura Differita"]
-            idx_td = {"TD01": 0, "TD17": 1, "TD04": 2, "TD24": 3}.get(tipo_doc_default, 0)
+            opzioni_td = [
+                "TD01 - Fattura Ordinaria",
+                "TD17 - Integrazione / Autofattura Servizi Estero",
+                "TD18 - Integrazione Acquisto Beni Intra-UE",
+                "TD19 - Integrazione Beni Art. 17 c.2",
+                "TD04 - Nota di Credito",
+                "TD24 - Fattura Differita",
+            ]
+            mappa_td = {"TD01": 0, "TD17": 1, "TD18": 2, "TD19": 3, "TD04": 4, "TD24": 5}
+            idx_td = mappa_td.get(tipo_doc_default, 0)
             tipo_doc = st.selectbox("Tipo Documento", opzioni_td, index=idx_td, key=f"td_{fid}").split(" - ")[0]
         with cd2:
             num_doc = st.text_input("Numero Documento / Ordine", value=str(inv.get("numero_documento", "1")), key=f"num_{fid}")
@@ -526,8 +573,18 @@ def render_scheda_fattura(item):
 
         col_t1, col_t2 = st.columns([3, 1])
         with col_t1:
-            natura_default = str(inv.get("natura") or ("N3.2" if (ced_paese != "IT" and aliquota_1 == 0.0) else ""))
-            natura_iva = st.text_input("Natura (se IVA 0%, es. N3.2 UE / N2.2 Extra-UE)", value=natura_default, key=f"nat_{fid}")
+            nat_corrente = str(inv.get("natura") or "").strip().upper()
+            if nat_corrente not in VALID_NATURA:
+                nat_corrente = ""
+            idx_nat = CODICI_NATURA_ORDINATI.index(nat_corrente) if nat_corrente in CODICI_NATURA_ORDINATI else 0
+            natura_scelta = st.selectbox(
+                "Natura IVA (OBBLIGATORIA se Aliquota = 0%, nessun default automatico)",
+                options=OPZIONI_NATURA_ADE,
+                index=idx_nat,
+                format_func=lambda x: "-- Seleziona Natura IVA (richiesta se IVA 0%) --" if x == "" else x,
+                key=f"nat_{fid}"
+            )
+            natura_iva = natura_scelta.split(" - ")[0].strip() if natura_scelta else ""
         with col_t2:
             totale_doc = st.number_input("Totale Fattura AdE (€)", value=float(inv.get("totale_documento", 0.0)), step=0.01, key=f"tot_{fid}")
 
@@ -574,7 +631,7 @@ def render_scheda_fattura(item):
         inv["ritenuta"] = ritenuta_1
         inv["acconto"] = acconto_1
         inv["totale_documento"] = totale_doc
-        inv["natura"] = natura_iva
+        inv["natura"] = "" if aliquota_1 > 0.0 else natura_iva
         inv["iban"] = iban_doc
         inv["data_scadenza"] = scadenza_pag.strftime("%Y-%m-%d")
         inv["modalita_pagamento"] = metodo_pag
@@ -584,6 +641,8 @@ def render_scheda_fattura(item):
             payload_nuovo["riepilogo_iva"], payload_nuovo["totale_documento"], ritenuta=payload_nuovo["ritenuta"]
         )
         segnalazioni = []
+        if not xml_nuovo:
+            segnalazioni.append("Aliquota IVA pari a 0.00%: seleziona la Natura IVA dal menu a tendina.")
         if ced_piva and not valida_partita_iva(ced_piva, ced_paese):
             segnalazioni.append(f"P.IVA Fornitore '{ced_piva}' ({ced_paese}) non valida.")
         if cess_piva and not valida_partita_iva(cess_piva, cess_paese):
@@ -592,12 +651,17 @@ def render_scheda_fattura(item):
         item["invoice_data"] = inv
         item["xml_content"] = xml_nuovo
         item["xml_filename"] = nome_nuovo
-        item["validation_report"] = (quadratura_ok and len(segnalazioni) == 0, segnalazioni + errs)
-        item["xml_aggiornato"] = True
+        item["validation_report"] = (quadratura_ok and len(segnalazioni) == 0 and bool(xml_nuovo), segnalazioni + errs)
+        item["xml_aggiornato"] = bool(xml_nuovo)
         st.session_state["invoice_cache"][fid] = item
         st.rerun()
 
-    if item.get("xml_content"):
+    if not item.get("xml_content"):
+        st.error(
+            "⛔ **Esportazione XML bloccata:** L'aliquota IVA è pari a 0.00% ma non hai selezionato alcuna Natura IVA. "
+            "Scegli il codice corretto dal menu a tendina sopra (es. N3.2 o N2.2) e clicca su **'💾 Aggiorna Modifiche e Rigenera XML'** per sbloccare il download."
+        )
+    else:
         if item.get("xml_aggiornato"):
             st.success("✅ **Modifiche salvate e XML rigenerato con successo!**")
 
@@ -611,16 +675,17 @@ def render_scheda_fattura(item):
                 for a in anomalie:
                     st.write(f"- {a}")
 
+        xml_bytes_utf8 = item["xml_content"].encode("utf-8")
         zip_bytes = io.BytesIO()
         with zipfile.ZipFile(zip_bytes, "w", zipfile.ZIP_DEFLATED) as z:
-            z.writestr(item["xml_filename"], item["xml_content"].encode("utf-8"))
+            z.writestr(item["xml_filename"], xml_bytes_utf8)
             z.writestr(item["orig_filename"], item["orig_bytes"])
         zip_bytes.seek(0)
 
         with c_down2:
             st.download_button(
                 label="💾 SCARICA FILE XML ORA",
-                data=item["xml_content"].encode("utf-8"),
+                data=xml_bytes_utf8,
                 file_name=item["xml_filename"],
                 mime="application/octet-stream",
                 key=f"dl_xml_{fid}",
@@ -724,9 +789,20 @@ batch_items = [st.session_state["invoice_cache"][fid] for fid in nuovi_fids]
 if len(batch_items) > 1:
     st.markdown(f"### 📚 Riepilogo Fatture Caricate ({len(batch_items)} documenti)")
     righe_riep = []
+    items_validi = []
+    items_bloccati = []
+
     for item in batch_items:
         d = item["invoice_data"]
         ok_it, _ = item["validation_report"]
+        bloccato = not bool(item.get("xml_content"))
+        if bloccato:
+            items_bloccati.append(item)
+            stato_txt = "🔴 Bloccato (Seleziona Natura IVA)"
+        else:
+            items_validi.append(item)
+            stato_txt = "🟢 OK" if ok_it else "🟡 Verifica"
+
         tot_d = float(d.get("totale_documento", 0.0))
         rit_d = float(d.get("ritenuta", 0.0))
         acc_d = float(d.get("acconto", 0.0))
@@ -740,97 +816,107 @@ if len(batch_items) > 1:
             "Data": d.get("data_documento", ""),
             "Imponibile (€)": round(float(d.get("imponibile", 0.0)), 2),
             "IVA (€)": round(float(d.get("imposta", 0.0)), 2),
+            "Natura": d.get("natura", "") or "—",
             "Totale AdE (€)": round(tot_d, 2),
             "Netto CONSPAY (€)": netto_c,
-            "File XML": item["xml_filename"],
-            "Stato": "🟢 OK" if ok_it else "🟡 Verifica",
+            "File XML": item["xml_filename"] if not bloccato else "BLOCCATO",
+            "Stato": stato_txt,
         })
     st.dataframe(pd.DataFrame(righe_riep), use_container_width=True, hide_index=True)
 
-    zip_only_xml = io.BytesIO()
-    zip_all_full = io.BytesIO()
-    nomi_usati_xml = set()
-    nomi_usati_pdf = set()
-    with zipfile.ZipFile(zip_only_xml, "w", zipfile.ZIP_DEFLATED) as z_xml:
-        for item in batch_items:
-            x_name = item["xml_filename"]
-            if x_name in nomi_usati_xml:
-                x_name = f"{item['idx']:02d}_{x_name}"
-            nomi_usati_xml.add(x_name)
-            z_xml.writestr(x_name, item["xml_content"].encode("utf-8"))
-    nomi_usati_xml = set()
-    with zipfile.ZipFile(zip_all_full, "w", zipfile.ZIP_DEFLATED) as z_full:
-        for item in batch_items:
-            x_name = item["xml_filename"]
-            if x_name in nomi_usati_xml:
-                x_name = f"{item['idx']:02d}_{x_name}"
-            nomi_usati_xml.add(x_name)
-            z_full.writestr(x_name, item["xml_content"].encode("utf-8"))
-            p_name = item["orig_filename"]
-            if p_name in nomi_usati_pdf:
-                p_name = f"{item['idx']:02d}_{p_name}"
-            nomi_usati_pdf.add(p_name)
-            z_full.writestr(p_name, item["orig_bytes"])
-    zip_only_xml.seek(0)
-    zip_all_full.seek(0)
-
-    cb1, cb2 = st.columns(2)
-    with cb1:
-        st.download_button(
-            label=f"📦 SCARICA TUTTI GLI XML ({len(batch_items)} file in ZIP)",
-            data=zip_only_xml.getvalue(),
-            file_name=f"Fatture_XML_{datetime.today().strftime('%Y%m%d_%H%M')}.zip",
-            mime="application/zip",
-            key="btn_dl_batch_xml",
-            use_container_width=True,
-            type="primary"
-        )
-    with cb2:
-        st.download_button(
-            label="🗂️ SCARICA PACCHETTO COMPLETO (PDF + XML)",
-            data=zip_all_full.getvalue(),
-            file_name=f"Pacchetto_Completo_{datetime.today().strftime('%Y%m%d_%H%M')}.zip",
-            mime="application/zip",
-            key="btn_dl_batch_full",
-            use_container_width=True
+    if items_bloccati:
+        nomi_bl = ", ".join(it["orig_filename"] for it in items_bloccati)
+        st.error(
+            f"⛔ **{len(items_bloccati)} documento/i bloccato/i** per Natura IVA mancante con Aliquota 0%: `{nomi_bl}`. "
+            f"Apri la scheda sottostante, seleziona la Natura IVA dal menu a tendina e salva per sbloccare il download."
         )
 
-    if st.button(
-        f"☁️ ARCHIVIA TUTTE LE {len(batch_items)} FATTURE PER CLIENTE E MESE ({modo_archivio})",
-        key="btn_archivia_batch",
-        use_container_width=True
-    ):
-        with st.status("Archiviazione ordinata per Cliente / Anno / Mese...", expanded=True) as st_arch:
-            bar_a = st.progress(0)
-            tot_a = len(batch_items)
-            tutti_ok = True
-            for i_a, item in enumerate(batch_items, start=1):
-                ok_a, msg_a, nuovo_c = archivia_singolo_item(item)
-                if ok_a:
-                    tag_c = "🆕 Nuovo cliente" if nuovo_c else "📂 Cliente esistente"
-                    st.write(f"✅ {tag_c} ➔ `{msg_a}`")
-                else:
-                    tutti_ok = False
-                    st.error(f"❌ {item['orig_filename']}: {msg_a}")
-                bar_a.progress(i_a / tot_a)
-            st_arch.update(
-                label="✅ Archiviazione completata!" if tutti_ok else "⚠️ Archiviazione completata con avvisi",
-                state="complete" if tutti_ok else "error",
-                expanded=True
+    if items_validi:
+        zip_only_xml = io.BytesIO()
+        zip_all_full = io.BytesIO()
+        nomi_usati_xml = set()
+        nomi_usati_pdf = set()
+        with zipfile.ZipFile(zip_only_xml, "w", zipfile.ZIP_DEFLATED) as z_xml:
+            for item in items_validi:
+                x_name = item["xml_filename"]
+                if x_name in nomi_usati_xml:
+                    x_name = f"{item['idx']:02d}_{x_name}"
+                nomi_usati_xml.add(x_name)
+                z_xml.writestr(x_name, item["xml_content"].encode("utf-8"))
+        nomi_usati_xml = set()
+        with zipfile.ZipFile(zip_all_full, "w", zipfile.ZIP_DEFLATED) as z_full:
+            for item in items_validi:
+                x_name = item["xml_filename"]
+                if x_name in nomi_usati_xml:
+                    x_name = f"{item['idx']:02d}_{x_name}"
+                nomi_usati_xml.add(x_name)
+                z_full.writestr(x_name, item["xml_content"].encode("utf-8"))
+                p_name = item["orig_filename"]
+                if p_name in nomi_usati_pdf:
+                    p_name = f"{item['idx']:02d}_{p_name}"
+                nomi_usati_pdf.add(p_name)
+                z_full.writestr(p_name, item["orig_bytes"])
+        zip_only_xml.seek(0)
+        zip_all_full.seek(0)
+
+        cb1, cb2 = st.columns(2)
+        with cb1:
+            st.download_button(
+                label=f"📦 SCARICA GLI XML PRONTI ({len(items_validi)} file in ZIP)",
+                data=zip_only_xml.getvalue(),
+                file_name=f"Fatture_XML_{datetime.today().strftime('%Y%m%d_%H%M')}.zip",
+                mime="application/zip",
+                key="btn_dl_batch_xml",
+                use_container_width=True,
+                type="primary"
             )
+        with cb2:
+            st.download_button(
+                label=f"🗂️ SCARICA PACCHETTO COMPLETO ({len(items_validi)} PDF + XML)",
+                data=zip_all_full.getvalue(),
+                file_name=f"Pacchetto_Completo_{datetime.today().strftime('%Y%m%d_%H%M')}.zip",
+                mime="application/zip",
+                key="btn_dl_batch_full",
+                use_container_width=True
+            )
+
+        if st.button(
+            f"☁️ ARCHIVIA LE {len(items_validi)} FATTURE PRONTE PER CLIENTE E MESE ({modo_archivio})",
+            key="btn_archivia_batch",
+            use_container_width=True
+        ):
+            with st.status("Archiviazione ordinata per Cliente / Anno / Mese...", expanded=True) as st_arch:
+                bar_a = st.progress(0)
+                tot_a = len(items_validi)
+                tutti_ok = True
+                for i_a, item in enumerate(items_validi, start=1):
+                    ok_a, msg_a, nuovo_c = archivia_singolo_item(item)
+                    if ok_a:
+                        tag_c = "🆕 Nuovo cliente" if nuovo_c else "📂 Cliente esistente"
+                        st.write(f"✅ {tag_c} ➔ `{msg_a}`")
+                    else:
+                        tutti_ok = False
+                        st.error(f"❌ {item['orig_filename']}: {msg_a}")
+                    bar_a.progress(i_a / tot_a)
+                st_arch.update(
+                    label="✅ Archiviazione completata!" if tutti_ok else "⚠️ Archiviazione completata con avvisi",
+                    state="complete" if tutti_ok else "error",
+                    expanded=True
+                )
 
     st.markdown("---")
     st.markdown("### 📝 Apri e Modifica le Singole Fatture")
     st.caption("Clicca su una fattura qui sotto per aprire tutti i suoi campi modificabili:")
     for item in batch_items:
         d = item["invoice_data"]
-        stato_ic = "🟢 OK" if item["validation_report"][0] else "🟡 Verifica"
+        bloccato = not bool(item.get("xml_content"))
+        stato_ic = "🔴 Natura IVA mancante" if bloccato else ("🟢 OK" if item["validation_report"][0] else "🟡 Verifica")
         titolo_exp = (
             f"📄 {item['idx']}) {item['orig_filename']} — "
             f"{d.get('cedente_denominazione', '')} | "
             f"Tot: {float(d.get('totale_documento', 0.0)):.2f}€ ({stato_ic})"
         )
-        with st.expander(titolo_exp, expanded=(item["idx"] == 1)):
+        with st.expander(titolo_exp, expanded=(bloccato or item["idx"] == 1)):
             render_scheda_fattura(item)
 else:
     render_scheda_fattura(batch_items[0])
