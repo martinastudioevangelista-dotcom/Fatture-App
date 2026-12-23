@@ -1,6 +1,7 @@
 # === INIZIO FILE xml_generator.py ===
 """
 xml_generator.py - STANDARD UFFICIALE FATTURAPA v1.2 (FPR12) / TEAMSYSTEM eCons
+- Risolto NameError su iban_valido
 - Generazione sempre sbloccata: produce SEMPRE l'XML valido senza bloccare l'utente
 - IdTrasmittente SEMPRE IT 09291971217
 - Se AliquotaIVA > 0 (es. 22%): tag <Natura> escluso al 100%
@@ -341,7 +342,11 @@ def genera_xml_teamsystem(data=None) -> str:
     totale = tot_input if (tot_input > 0 and abs(tot_input - totale_lordo) <= 0.02) else totale_lordo
     netto_a_pagare = round(max(0.0, totale - ritenuta - acconto), 2)
 
-    # 5. CONSPAY E PAGAMENTO
+    # 5. CONSPAY E PAGAMENTO (Definizioni complete per evitare NameError)
+    iban_raw = str(data.get("iban") or "")
+    iban_clean = re.sub(r"[^A-Za-z0-9]", "", iban_raw).upper()
+    iban_valido = bool(re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", iban_clean))
+
     data_scad_raw = str(data.get("data_scadenza") or data.get("scadenza") or data_doc).strip()[:10]
     data_scad = data_scad_raw if re.fullmatch(r"\d{4}-\d{2}-\d{2}", data_scad_raw) else data_doc
     metodo_pag = _norm_modalita_pagamento(data.get("modalita_pagamento") or data.get("metodo_pagamento"))
