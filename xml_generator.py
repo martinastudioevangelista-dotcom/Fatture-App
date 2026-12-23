@@ -1,11 +1,12 @@
 # === INIZIO FILE xml_generator.py ===
 """
 xml_generator.py - STANDARD UFFICIALE FATTURAPA v1.2 (FPR12) / TEAMSYSTEM eCons
-- IdTrasmittente SEMPRE IT 09291971217
-- Se AliquotaIVA == 0.00 e Natura è assente: NON fa crashare l'app e NON inventa default (restituisce stringa vuota)
-- Se AliquotaIVA > 0.00: tag <Natura> escluso al 100%
-- Matching Ditta garantito in TeamSystem con P.IVA e Codice Fiscale
-- Nomi file puliti senza spazi prima di .xml
+REGOLE FISCALI RIGOROSE:
+1. IdTrasmittente SEMPRE IT 09291971217 (nessuna sovrascrittura con P.IVA cedente/cessionario).
+2. NESSUN fallback automatico per <Natura> (vietati N2.2/N3.2/N6.9 inventati, tag vuoti o placeholder).
+3. AliquotaIVA > 0.00: <Natura> OMESSO sia in <DettaglioLinee> sia in <DatiRiepilogo>.
+4. AliquotaIVA == 0.00: <Natura> OBBLIGATORIA. Se assente o non valida, solleva NaturaIVAMancanteError.
+5. Nessuna blindatura posticcia con .replace(); genera_nome_file_sdi pulito con .replace(" ", "").
 """
 
 from datetime import datetime
@@ -41,7 +42,7 @@ INVALID_NATURA_PLACEHOLDERS = {
 
 
 class NaturaIVAMancanteError(ValueError):
-    """Segnala che AliquotaIVA è 0.00 ma la Natura IVA non è stata specificata."""
+    """Eccezione bloccante sollevata quando AliquotaIVA == 0.00 senza un codice Natura valido."""
     pass
 
 
@@ -111,7 +112,7 @@ def _is_aliquota_zero(val) -> bool:
 
 
 def _valida_natura_stretta(val) -> str:
-    """Valida il codice Natura IVA senza applicare MAI alcun default automatico."""
+    """Valida il codice Natura senza applicare MAI alcun default automatico."""
     if val is None:
         return ""
     n = str(val).strip().upper()
@@ -120,8 +121,26 @@ def _valida_natura_stretta(val) -> str:
     return n if n in VALID_NATURA else ""
 
 
+def _riferimento_normativo_per_natura(natura: str) -> str:
+    diciture = {
+        "N1": "Operazione esclusa ex art. 15 DPR 633/72",
+        "N2.1": "Non soggetta ad IVA ex artt. da 7 a 7-septies DPR 633/72",
+        "N2.2": "Non soggetta ad IVA - operazione priva di requisito territoriale",
+        "N3.1": "Non imponibile - esportazioni art. 8 DPR 633/72",
+        "N3.2": "Non imponibile - cessioni intracomunitarie art. 41 DL 331/93",
+        "N3.3": "Non imponibile - cessioni verso San Marino art. 71 DPR 633/72",
+        "N3.4": "Non imponibile - operazioni assimilate alle cessioni all'esportazione",
+        "N3.5": "Non imponibile a seguito di dichiarazione d'intento art. 8 c. 1 lett. c",
+        "N3.6": "Non imponibile - altre operazioni che non concorrono al plafond",
+        "N4": "Operazione esente art. 10 DPR 633/72",
+        "N5": "Regime del margine beni usati DL 41/1995",
+        "N6.9": "Inversione contabile - altri casi",
+    }
+    return diciture.get(natura, "Operazione non imponibile / non soggetta ad IVA")
+
+
 def genera_nome_file_sdi(data: dict = None, progressivo: str = "00001") -> str:
-    """Genera nomi file puliti senza spazi prima dell'estensione .xml (es. IT60751602285_00001.xml)."""
+    """Genera il nome file pulito IT<IdCodice>_<Progressivo>.xml senza spazi."""
     if not isinstance(data, dict):
         data = {}
 
@@ -274,7 +293,7 @@ def genera_xml_teamsystem(data=None) -> str:
         max_len=1000,
     )
 
-    # 4. QUADRATURA CONTABILE
+    # 4. QUADRATURA CONTABILE E VALIDAZIONE RIGOROSA NATURA IVA
     try:
         imponibile = round(float(data.get("imponibile", 0.0) or 0.0), 2)
     except (ValueError, TypeError):
@@ -287,10 +306,14 @@ def genera_xml_teamsystem(data=None) -> str:
         aliquota = 0.00
         imposta = 0.00
         nat_val = _valida_natura_stretta(data.get("natura"))
-        # SE LA NATURA È ASSENTE AD ALIQUOTA ZERO:
-        # Restituisce stringa vuota "" (non fa crashare Streamlit e non inventa falsi default)
         if not nat_val:
-            return ""
+            val_ricevuto = data.get("natura")
+            dettaglio = f"valore ricevuto: '{val_ricevuto}'" if val_ricevuto not in (None, "") else "campo vuoto"
+            raise NaturaIVAMancanteError(
+                f"Aliquota IVA pari a 0.00% ma codice <Natura> non presente o non valido ({dettaglio}). "
+                f"Indicare esplicitamente un codice Natura valido (es. N2.1, N2.2, N3.1, N3.2, N4, N5, N6.x) "
+                f"per rispettare le specifiche AdE ed evitare scarti 00400 / 00429."
+            )
     else:
         try:
             aliquota = round(float(22.0 if aliq_raw is None else str(aliq_raw).replace(",", ".")), 2)
@@ -328,7 +351,7 @@ def genera_xml_teamsystem(data=None) -> str:
     data_scad = data_scad_raw if re.fullmatch(r"\d{4}-\d{2}-\d{2}", data_scad_raw) else data_doc
     metodo_pag = _norm_modalita_pagamento(data.get("modalita_pagamento") or data.get("metodo_pagamento"))
 
-    # 6. COMPOSIZIONE XML FATTURAPA v1.2
+    # 6. COMPOSIZIONE XML FATTURAPA v1.2 (FPR12)
     xml_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<p:FatturaElettronica xmlns:p="http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2" versione="FPR12">',
@@ -438,6 +461,7 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <AliquotaIVA>{aliquota:.2f}</AliquotaIVA>",
     ])
 
+    # Elemento 2.2.1.14 <Natura> generato SOLO se AliquotaIVA == 0.00
     if is_iva_zero and nat_val:
         xml_lines.append(f"        <Natura>{nat_val}</Natura>")
 
@@ -447,12 +471,21 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <AliquotaIVA>{aliquota:.2f}</AliquotaIVA>",
     ])
 
+    # Elemento 2.2.2.2 <Natura> inserito subito dopo 2.2.2.1 <AliquotaIVA> SOLO se 0.00
     if is_iva_zero and nat_val:
         xml_lines.append(f"        <Natura>{nat_val}</Natura>")
 
     xml_lines.extend([
         f"        <ImponibileImporto>{imponibile:.2f}</ImponibileImporto>",
         f"        <Imposta>{imposta:.2f}</Imposta>",
+    ])
+
+    # Elemento 2.2.2.8 <RiferimentoNormativo> posizionato dopo <Imposta> SOLO se Aliquota == 0.00
+    if is_iva_zero and nat_val:
+        ref_norm = _pulisci_testo(_riferimento_normativo_per_natura(nat_val), max_len=100)
+        xml_lines.append(f"        <RiferimentoNormativo>{ref_norm}</RiferimentoNormativo>")
+
+    xml_lines.extend([
         "      </DatiRiepilogo>",
         "    </DatiBeniServizi>",
         "    <DatiPagamento>",
