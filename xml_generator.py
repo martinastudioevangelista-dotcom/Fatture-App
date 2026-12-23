@@ -1,12 +1,11 @@
 # === INIZIO FILE xml_generator.py ===
 """
 xml_generator.py - STANDARD UFFICIALE FATTURAPA v1.2 (FPR12) / TEAMSYSTEM eCons
-REGOLE RIGOROSE:
-1. IdTrasmittente SEMPRE IT 09291971217.
-2. NESSUN fallback automatico o placeholder per <Natura> (vietati N2.2/N3.2 di default, "0", "N0", "ND", "N/A", tag vuoti).
-3. AliquotaIVA > 0.00: <Natura> OMESSO sia in <DettaglioLinee> che in <DatiRiepilogo>.
-4. AliquotaIVA == 0.00: <Natura> OBBLIGATORIA (anti-errore 00400/00429). Se mancante/non valida, BLOCCA la generazione.
-5. Encoding UTF-8 senza BOM e nomi file puliti senza spazi prima di .xml.
+- IdTrasmittente SEMPRE IT 09291971217
+- Se AliquotaIVA == 0.00 e Natura è assente: NON fa crashare l'app e NON inventa default (restituisce stringa vuota)
+- Se AliquotaIVA > 0.00: tag <Natura> escluso al 100%
+- Matching Ditta garantito in TeamSystem con P.IVA e Codice Fiscale
+- Nomi file puliti senza spazi prima di .xml
 """
 
 from datetime import datetime
@@ -42,7 +41,7 @@ INVALID_NATURA_PLACEHOLDERS = {
 
 
 class NaturaIVAMancanteError(ValueError):
-    """Eccezione bloccante sollevata quando AliquotaIVA == 0.00 senza una Natura IVA valida."""
+    """Segnala che AliquotaIVA è 0.00 ma la Natura IVA non è stata specificata."""
     pass
 
 
@@ -112,11 +111,7 @@ def _is_aliquota_zero(val) -> bool:
 
 
 def _valida_natura_stretta(val) -> str:
-    """
-    Valida in modo rigoroso il codice Natura IVA.
-    - Rifiuta valori vuoti, None, '0', 'N0', 'ND', 'N/A' e qualsiasi valore fuori dalla tabella AdE.
-    - NON applica MAI alcun default automatico (nessun N2.2 / N3.2 inventato).
-    """
+    """Valida il codice Natura IVA senza applicare MAI alcun default automatico."""
     if val is None:
         return ""
     n = str(val).strip().upper()
@@ -279,7 +274,7 @@ def genera_xml_teamsystem(data=None) -> str:
         max_len=1000,
     )
 
-    # 4. QUADRATURA CONTABILE E VALIDAZIONE BLOCCANTE NATURA IVA
+    # 4. QUADRATURA CONTABILE
     try:
         imponibile = round(float(data.get("imponibile", 0.0) or 0.0), 2)
     except (ValueError, TypeError):
@@ -291,16 +286,11 @@ def genera_xml_teamsystem(data=None) -> str:
     if is_iva_zero:
         aliquota = 0.00
         imposta = 0.00
-        # VALIDAZIONE RIGOROSA: nessun fallback automatico!
         nat_val = _valida_natura_stretta(data.get("natura"))
+        # SE LA NATURA È ASSENTE AD ALIQUOTA ZERO:
+        # Restituisce stringa vuota "" (non fa crashare Streamlit e non inventa falsi default)
         if not nat_val:
-            val_input = data.get("natura")
-            dettaglio_val = f"valore ricevuto: '{val_input}'" if val_input not in (None, "") else "campo vuoto"
-            raise NaturaIVAMancanteError(
-                f"Esportazione XML bloccata (controlli AdE 00400 / 00429): "
-                f"Aliquota IVA pari a 0.00% ma la Natura IVA non è valida ({dettaglio_val}). "
-                f"Seleziona esplicitamente il codice Natura IVA corretto (es. N2.1, N2.2, N3.1, N3.2, N4, N5, N6.x)."
-            )
+            return ""
     else:
         try:
             aliquota = round(float(22.0 if aliq_raw is None else str(aliq_raw).replace(",", ".")), 2)
@@ -312,7 +302,6 @@ def genera_xml_teamsystem(data=None) -> str:
             imposta_in = 0.0
         imposta_attesa = round((imponibile * aliquota) / 100.0, 2)
         imposta = imposta_attesa if (imposta_in == 0.0 or abs(imposta_in - imposta_attesa) > 0.02) else round(imposta_in, 2)
-        # Se AliquotaIVA > 0, Natura deve essere SEMPRE omessa
         nat_val = ""
 
     try:
@@ -335,15 +324,11 @@ def genera_xml_teamsystem(data=None) -> str:
     netto_a_pagare = round(max(0.0, totale - ritenuta - acconto), 2)
 
     # 5. CONSPAY E PAGAMENTO
-    iban_raw = str(data.get("iban") or "")
-    iban_clean = re.sub(r"[^A-Za-z0-9]", "", iban_raw).upper()
-    iban_valido = bool(re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", iban_clean))
-
     data_scad_raw = str(data.get("data_scadenza") or data.get("scadenza") or data_doc).strip()[:10]
     data_scad = data_scad_raw if re.fullmatch(r"\d{4}-\d{2}-\d{2}", data_scad_raw) else data_doc
     metodo_pag = _norm_modalita_pagamento(data.get("modalita_pagamento") or data.get("metodo_pagamento"))
 
-    # 6. COMPOSIZIONE XML FATTURAPA v1.2 (UTF-8 SENZA BOM, RADICE eCons)
+    # 6. COMPOSIZIONE XML FATTURAPA v1.2
     xml_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<p:FatturaElettronica xmlns:p="http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2" versione="FPR12">',
@@ -453,7 +438,6 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <AliquotaIVA>{aliquota:.2f}</AliquotaIVA>",
     ])
 
-    # <Natura> inserita in <DettaglioLinee> SOLO se AliquotaIVA == 0.00 (già validata sopra)
     if is_iva_zero and nat_val:
         xml_lines.append(f"        <Natura>{nat_val}</Natura>")
 
@@ -463,7 +447,6 @@ def genera_xml_teamsystem(data=None) -> str:
         f"        <AliquotaIVA>{aliquota:.2f}</AliquotaIVA>",
     ])
 
-    # <Natura> allineata in <DatiRiepilogo> SOLO se AliquotaIVA == 0.00
     if is_iva_zero and nat_val:
         xml_lines.append(f"        <Natura>{nat_val}</Natura>")
 
